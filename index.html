@@ -3,20 +3,26 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#072540">
 <title>Elf Delivery Racer · Mouse Secrets</title>
 <meta name="description" content="Elf Delivery Racer: race across snowy rooftops and deliver the gifts before Christmas morning! A free browser game by Mouse Secrets.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@600;800;900&display=swap" rel="stylesheet">
 <style>
-  html,body{margin:0;height:100%;background:#072540;overflow:hidden;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
-  #game{position:fixed;inset:0}
-  canvas{display:block}
+  html,body{margin:0;padding:0;width:100%;height:100%;height:100dvh;background:#072540;overflow:hidden;overscroll-behavior:none;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent;position:fixed;left:0;top:0}
+  #game{position:fixed;left:0;top:0;width:100vw;height:100vh;height:100dvh;touch-action:none}
+  canvas{display:block;touch-action:none}
+  #probe{position:fixed;left:0;top:0;visibility:hidden;pointer-events:none;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
 </style>
 <script src="https://cdn.jsdelivr.net/npm/phaser@3.80.1/dist/phaser.min.js"></script>
 </head>
 <body>
 <div id="game"></div>
+<div id="probe"></div>
 <script>
 'use strict';
 /* =========================================================
@@ -25,7 +31,30 @@
    ========================================================= */
 
 // ---------- 1. SETTINGS: size, brand colors, levels ----------
-const W = 960, H = 540;                        // 16:9 game screen
+// The game screen is 16:9 (960x540) on desktop and landscape phones, and TALL (420 wide, as tall as the phone) when a phone is held upright.
+let W = 960, H = 540, PORTRAIT = false, BAND = 0, LS = { t: 0, b: 0, l: 0, r: 0 };   // BAND = height reserved for thumb buttons, LS = notch-safe margins
+const IS_TOUCH = ('ontouchstart' in window) || (navigator.maxTouchPoints > 0);
+const IS_IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const CAN_FS = !IS_IOS && !!(document.fullscreenEnabled || document.webkitFullscreenEnabled);   // iPhone Safari has no fullscreen button
+function GAMEH() { return H - BAND; }              // height of the part of the screen where the game is drawn
+function calcLayout() {
+  const iw = Math.max(1, window.innerWidth), ih = Math.max(1, window.innerHeight);
+  const portrait = ih > iw * 1.02;
+  const o = { W: 960, H: 540, PORTRAIT: false, BAND: 0, LS: { t: 0, b: 0, l: 0, r: 0 } };
+  if (portrait) {
+    o.PORTRAIT = true; o.W = 420; o.H = Math.round(420 * Math.min(2.4, Math.max(1.25, ih / iw)));
+    o.BAND = IS_TOUCH ? Math.round(o.H * 0.23) : 0;
+    let t = 0, b = 0, l = 0, r = 0;
+    const pr = document.getElementById('probe');
+    if (pr) { const cs = getComputedStyle(pr); t = parseFloat(cs.paddingTop) || 0; r = parseFloat(cs.paddingRight) || 0; b = parseFloat(cs.paddingBottom) || 0; l = parseFloat(cs.paddingLeft) || 0; }
+    const q = new URLSearchParams(location.search).get('safe');       // testing helper: ?safe=47,34
+    if (q) { const a = q.split(',').map(Number); t = a[0] || 0; b = a[1] || 0; }
+    const k = o.W / iw; o.LS = { t: Math.round(t * k), b: Math.round(b * k), l: Math.round(l * k), r: Math.round(r * k) };
+  }
+  return o;
+}
+function applyLayout(o) { W = o.W; H = o.H; PORTRAIT = o.PORTRAIT; BAND = o.BAND; LS = o.LS; }
+applyLayout(calcLayout());
 const PINK = 0xFF00AB, BLUE = 0x00ABFF, CYAN = 0x04EDFB, NAVY = 0x072540, GOLD = 0xFFD34D;
 const FONT = 'Outfit, "Trebuchet MS", Arial, sans-serif';
 const HS_KEY = 'elfDeliveryRacer.highScore', MUTE_KEY = 'elfDeliveryRacer.muted';
@@ -44,8 +73,8 @@ const LEVELS = [
 const SPEED = 275, JUMP = 660, GRAVITY = 1500;
 
 // The current run: level, score, lives, gifts in the sack
-const G = { level: 0, score: 0, lives: 3, sack: 0, delivered: 0 };
-function resetRun() { G.level = 0; G.score = 0; G.lives = 3; G.sack = 0; G.delivered = 0; }
+const G = { level: 0, score: 0, lives: 3, sack: 0, delivered: 0, inRun: false, phase: 'title' };
+function resetRun() { G.inRun = true; G.level = 0; G.score = 0; G.lives = 3; G.sack = 0; G.delivered = 0; }
 function highScore() { return parseInt(store.get(HS_KEY, '0'), 10) || 0; }
 function saveHigh() { const isNew = G.score > highScore(); if (isNew) store.set(HS_KEY, String(G.score)); return isNew; }
 // Touch buttons write into this
@@ -294,7 +323,7 @@ function makeTextures(scene) {
   tex(scene, 'mountains', 1024, 320, g => {
     const Ht = 320;
     const range = (pts, col, cap) => {
-      g.fillStyle(col, 1); g.beginPath(); g.moveTo(0, Ht); pts.forEach(p => g.lineTo(p[0], p[1])); g.lineTo(1024, Ht); g.closePath(); g.fillPath();
+      g.fillStyle(col, 1); g.beginPath(); g.moveTo(0, Ht - 3); pts.forEach(p => g.lineTo(p[0], p[1])); g.lineTo(1024, Ht - 3); g.closePath(); g.fillPath();
       g.fillStyle(cap, 1);
       for (let i = 1; i < pts.length - 1; i++) {
         const [px, py] = pts[i], L = pts[i - 1], R = pts[i + 1];
@@ -320,7 +349,7 @@ function makeTextures(scene) {
       g.fillStyle(0xeaf4ff, 1); g.fillTriangle(x - 6, 250 - h * 0.12 - 2 * h * 0.26 - h * 0.3, x + 6, 250 - h * 0.12 - 2 * h * 0.26 - h * 0.3, x, 250 - h * 0.12 - 2 * h * 0.26 - h * 0.42);
     };
     for (let i = 0; i < 22; i++) { const x = 40 + R() * 944; pine(x, 90 + R() * 110, R() < 0.5 ? 0x1e5a4a : 0x174a3d); }
-    g.fillStyle(0xdfe9ff, 1); g.fillRect(0, 244, 1024, 16);
+    g.fillStyle(0xdfe9ff, 1); g.fillRect(0, 244, 1024, 13);
   });
   tex(scene, 'village', 1200, 240, g => {
     const R = rng(21), lights = [PINK, BLUE, CYAN, GOLD];
@@ -336,7 +365,7 @@ function makeTextures(scene) {
       g.fillStyle(0x3a2418, 1); g.fillRect(x + w / 2 - 10, base - 32, 20, 32);
       for (let k = 0; k <= 14; k++) { const t = k / 14, lx = x - 6 + (w + 12) * t, ly = top + 3 + Math.sin(t * Math.PI * 3) * 3; g.fillStyle(lights[k % 4], 0.35); g.fillCircle(lx, ly, 5); g.fillStyle(lights[k % 4], 1); g.fillCircle(lx, ly, 2.4); }
     }
-    g.fillStyle(0xe8f2ff, 1); g.fillRect(0, 232, 1200, 8);
+    g.fillStyle(0xe8f2ff, 1); g.fillRect(0, 232, 1200, 5);
   });
   tex(scene, 'goal', 300, 240, g => {
     g.fillStyle(0x7a3024, 1); g.fillRect(205, 20, 34, 70); g.fillStyle(0xffffff, 1); g.fillRoundedRect(200, 14, 44, 11, 5);
@@ -358,25 +387,29 @@ function makeTextures(scene) {
   ctx.fillStyle = grd; ctx.fillRect(0, 0, 4, 256); sky.refresh();
 }
 
-// The sky, stars, moon, mountains, trees and village that scroll at different speeds
-function buildBackdrop(scene) {
+// The sky, stars, moon, mountains, trees and village that scroll at different speeds.
+// dy shifts the horizon down (portrait phones have lots of extra sky above the rooftops).
+function buildBackdrop(scene, dy) {
+  dy = dy || 0;
+  const P = PORTRAIT, sm = P ? 1.5 : 1, stt = P ? 1.3 : 1, sv = P ? 1.15 : 1;
   scene.add.image(0, 0, 'sky').setOrigin(0).setDisplaySize(W, H).setScrollFactor(0).setDepth(-100);
-  const R = rng(99);
-  for (let i = 0; i < 110; i++) {
-    const s = scene.add.image(R() * W, R() * H * 0.62, 'flake').setScrollFactor(0).setDepth(-99).setScale(0.12 + R() * 0.3).setAlpha(0.4 + R() * 0.6);
+  const R = rng(99), starsH = P ? H * 0.7 : H * 0.62, n = P ? 190 : 110;
+  for (let i = 0; i < n; i++) {
+    const s = scene.add.image(R() * W, R() * starsH, 'flake').setScrollFactor(0).setDepth(-99).setScale(0.12 + R() * 0.3).setAlpha(0.4 + R() * 0.6);
     if (i % 4 === 0) scene.tweens.add({ targets: s, alpha: 0.1, duration: 600 + R() * 1400, yoyo: true, repeat: -1, delay: R() * 1500 });
   }
-  for (let i = 0; i < 10; i++) { const s = scene.add.image(R() * W, R() * H * 0.45, 'spark').setScrollFactor(0).setDepth(-99).setScale(0.35 + R() * 0.3); scene.tweens.add({ targets: s, alpha: 0.3, scale: s.scale * 0.6, duration: 900 + R() * 900, yoyo: true, repeat: -1 }); }
-  scene.add.image(790, 110, 'glow').setScale(2.4).setTint(0xfff3c4).setAlpha(0.45).setScrollFactor(0).setDepth(-98);
-  scene.add.image(790, 110, 'moon').setScale(0.85).setScrollFactor(0).setDepth(-97);
-  const m = scene.add.tileSprite(0, 150, W, 320, 'mountains').setOrigin(0).setScrollFactor(0).setDepth(-90);
-  const t = scene.add.tileSprite(0, 235, W, 260, 'trees').setOrigin(0).setScrollFactor(0).setDepth(-80);
-  const v = scene.add.tileSprite(0, 290, W, 240, 'village').setOrigin(0).setScrollFactor(0).setDepth(-70).setTint(0xb8bce6);
-  return { update(sx) { m.tilePositionX = sx * 0.08; t.tilePositionX = sx * 0.2; v.tilePositionX = sx * 0.35; } };
+  for (let i = 0; i < (P ? 18 : 10); i++) { const s = scene.add.image(R() * W, R() * starsH * 0.75, 'spark').setScrollFactor(0).setDepth(-99).setScale(0.35 + R() * 0.3); scene.tweens.add({ targets: s, alpha: 0.3, scale: s.scale * 0.6, duration: 900 + R() * 900, yoyo: true, repeat: -1 }); }
+  const mx = P ? W - 120 : 790, my = P ? 190 + LS.t : 110;
+  scene.add.image(mx, my, 'glow').setScale(2.4).setTint(0xfff3c4).setAlpha(0.45).setScrollFactor(0).setDepth(-98);
+  scene.add.image(mx, my, 'moon').setScale(0.85).setScrollFactor(0).setDepth(-97);
+  const m = scene.add.tileSprite(0, 470 + dy - 320 * sm, W, 320 * sm, 'mountains').setOrigin(0).setTileScale(sm).setScrollFactor(0).setDepth(-90);
+  const t = scene.add.tileSprite(0, 495 + dy - 260 * stt, W, 260 * stt, 'trees').setOrigin(0).setTileScale(stt).setScrollFactor(0).setDepth(-80);
+  const v = scene.add.tileSprite(0, 530 + dy - 240 * sv, W, 240 * sv, 'village').setOrigin(0).setTileScale(sv).setScrollFactor(0).setDepth(-70).setTint(0xb8bce6);
+  return { update(sx) { m.tilePositionX = sx * 0.08 / sm; t.tilePositionX = sx * 0.2 / stt; v.tilePositionX = sx * 0.35 / sv; } };
 }
 function addSnowfall(scene) {
   return scene.add.particles(0, 0, 'flake', {
-    x: { min: -50, max: W + 50 }, y: -10, lifespan: 9000, speedY: { min: 35, max: 85 }, speedX: { min: -25, max: 15 },
+    x: { min: -50, max: W + 50 }, y: -10, lifespan: Math.round(H / 55 * 1000), speedY: { min: 35, max: 85 }, speedX: { min: -25, max: 15 },
     scale: { min: 0.25, max: 0.9 }, alpha: { min: 0.5, max: 1 }, frequency: 70, quantity: 1
   }).setScrollFactor(0).setDepth(50);
 }
@@ -441,58 +474,77 @@ function wordmark(scene, x, y, size, depth) {
 function muteKey(scene) { scene.input.keyboard.on('keydown-M', () => { Sound.init(); Sound.toggleMute(); scene.events.emit('mutechange'); }); }
 
 // ---------- 4. SCENES ----------
+// Small fullscreen button (hidden where the browser can't do fullscreen, like iPhone Safari)
+function fsButton(scene, x, y) {
+  if (!CAN_FS) return null;
+  const g = scene.add.graphics().setDepth(70), r = 22;
+  g.fillStyle(0x0b1a33, 0.78); g.fillCircle(x, y, r); g.lineStyle(2, CYAN, 0.45); g.strokeCircle(x, y, r); g.lineStyle(3, 0xffffff, 1);
+  [[-1, -1], [1, -1], [-1, 1], [1, 1]].forEach(([sx, sy]) => { g.lineBetween(x + sx * 9, y + sy * 9, x + sx * 4, y + sy * 9); g.lineBetween(x + sx * 9, y + sy * 9, x + sx * 9, y + sy * 4); });
+  const z = scene.add.zone(x - r, y - r, r * 2, r * 2).setOrigin(0).setInteractive({ useHandCursor: true }).setDepth(71);
+  z.on('pointerdown', () => { scene.blockStart = true; scene.time.delayedCall(300, () => { scene.blockStart = false; }); });
+  z.on('pointerup', () => { try { scene.scale.toggleFullscreen(); } catch (e) {} });
+  return z;
+}
+
 class Boot extends Phaser.Scene {
   constructor() { super('Boot'); }
   create() {
     makeTextures(this);
     this.anims.create({ key: 'run', frames: ['elf_r0', 'elf_r1', 'elf_r2', 'elf_r3'].map(k => ({ key: k })), frameRate: 12, repeat: -1 });
     this.anims.create({ key: 'waddle', frames: [{ key: 'snowman0' }, { key: 'snowman1' }], frameRate: 3, repeat: -1 });
-    this.scene.start('Title');
+    this.scene.start(G.inRun ? 'Play' : 'Title');     // after a screen rotation we jump straight back into the level
   }
 }
 
 class Title extends Phaser.Scene {
   constructor() { super('Title'); }
   create() {
-    this.bd = buildBackdrop(this); this.sx = 0;
-    const roofY = 468;
+    G.phase = 'title';
+    const P = PORTRAIT, roofY = P ? Math.round(H * 0.8) : 468;
+    this.bd = buildBackdrop(this, roofY - 468); this.sx = 0;
     this.add.tileSprite(0, roofY, W, H - roofY, 'wall').setOrigin(0).setDepth(10);
     drawCap(this, { x: 10, y: roofY, w: W - 20 }, rng(3));
-    this.add.image(120, roofY, 'chimney').setOrigin(0.5, 1).setDepth(12);
-    this.add.image(840, roofY, 'chimney').setOrigin(0.5, 1).setDepth(12);
-    this.smoke = this.add.particles(0, 0, 'smoke', { lifespan: 2600, speedY: { min: -45, max: -25 }, speedX: { min: 5, max: 20 }, scale: { start: 0.5, end: 1.6 }, alpha: { start: 0.55, end: 0 }, frequency: 260, emitZone: { type: 'random', source: new Phaser.Geom.Rectangle(-6, 0, 12, 2) } });
-    this.smoke.setPosition(120, roofY - 54);
-    this.add.particles(840, roofY - 54, 'smoke', { lifespan: 2600, speedY: { min: -45, max: -25 }, speedX: { min: 5, max: 20 }, scale: { start: 0.5, end: 1.6 }, alpha: { start: 0.55, end: 0 }, frequency: 300 });
-    this.elf = this.add.sprite(300, roofY - 32, 'elf_r0').setScale(1.6).setDepth(30).play('run');
+    const c1 = P ? 70 : 120, c2 = P ? W - 70 : 840;
+    this.add.image(c1, roofY, 'chimney').setOrigin(0.5, 1).setDepth(12);
+    this.add.image(c2, roofY, 'chimney').setOrigin(0.5, 1).setDepth(12);
+    this.add.particles(c1, roofY - 54, 'smoke', { lifespan: 2600, speedY: { min: -45, max: -25 }, speedX: { min: 5, max: 20 }, scale: { start: 0.5, end: 1.6 }, alpha: { start: 0.55, end: 0 }, frequency: 260 });
+    this.add.particles(c2, roofY - 54, 'smoke', { lifespan: 2600, speedY: { min: -45, max: -25 }, speedX: { min: 5, max: 20 }, scale: { start: 0.5, end: 1.6 }, alpha: { start: 0.55, end: 0 }, frequency: 300 });
+    this.elf = this.add.sprite(P ? W * 0.3 : 300, roofY - 32, 'elf_r0').setScale(1.6).setDepth(30).play('run');
     this.tweens.add({ targets: this.elf, y: roofY - 120, duration: 420, yoyo: true, repeat: -1, repeatDelay: 900, ease: 'Quad.easeOut', onYoyo: () => this.elf.stop().setTexture('elf_fall'), onRepeat: () => this.elf.play('run') });
-    this.add.sprite(680, roofY - 2, 'snowman0').setOrigin(0.5, 1).setScale(1.3).setDepth(20).play('waddle');
-    [[470, 390, 'gift0'], [560, 360, 'gift1'], [380, 330, 'gift2']].forEach(([x, y, k], i) => {
+    this.add.sprite(P ? W * 0.74 : 680, roofY - 2, 'snowman0').setOrigin(0.5, 1).setScale(1.3).setDepth(20).play('waddle');
+    const gp = P ? [[W * 0.46, roofY - 90, 'gift0'], [W * 0.6, roofY - 135, 'gift1'], [W * 0.36, roofY - 190, 'gift2']] : [[470, 390, 'gift0'], [560, 360, 'gift1'], [380, 330, 'gift2']];
+    gp.forEach(([x, y, k], i) => {
       const gl = this.add.image(x, y, 'glow').setScale(0.7).setBlendMode('ADD').setTint(k === 'gift1' ? BLUE : k === 'gift0' ? PINK : CYAN).setDepth(19);
       const gi = this.add.image(x, y, k).setScale(1.3).setDepth(20);
       this.tweens.add({ targets: [gl, gi], y: y - 10, duration: 900 + i * 150, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
     });
     addSnowfall(this);
     // Title panel
-    wordmark(this, W / 2, 46, 30, 40);
-    this.add.text(W / 2, 76, 'presents', { fontFamily: FONT, fontSize: '16px', fontStyle: '600', color: '#cfe9ff' }).setOrigin(0.5).setDepth(40);
+    const T = P ? LS.t : 0, wy = P ? T + 56 : 46;
+    wordmark(this, W / 2, wy, P ? 34 : 30, 40);
+    this.add.text(W / 2, wy + 30, 'presents', { fontFamily: FONT, fontSize: '16px', fontStyle: '600', color: '#cfe9ff' }).setOrigin(0.5).setDepth(40);
     const mk = (txt, y, size) => {
-      const t = this.add.text(W / 2, y, txt, { fontFamily: FONT, fontSize: size + 'px', fontStyle: '900', color: '#ffffff', stroke: '#FF00AB', strokeThickness: 10, padding: { x: 8, y: 8 } }).setOrigin(0.5).setDepth(40);
+      const t = this.add.text(W / 2, y, txt, { fontFamily: FONT, fontSize: size + 'px', fontStyle: '900', color: '#ffffff', stroke: '#FF00AB', strokeThickness: P ? 9 : 10, padding: { x: 8, y: 8 } }).setOrigin(0.5).setDepth(40);
       t.setShadow(5, 6, '#00ABFF', 0, true, false);
       const grd = t.context.createLinearGradient(0, 0, 0, t.height); grd.addColorStop(0.2, '#ffffff'); grd.addColorStop(1, '#9ff6ff'); t.setFill(grd);
       return t;
     };
-    const t1 = mk('ELF DELIVERY', 132, 66), t2 = mk('RACER', 198, 72);
+    const t1y = P ? Math.max(Math.round(H * 0.17), wy + 100) : 132, t2y = t1y + (P ? 66 : 66);
+    const t1 = mk('ELF DELIVERY', t1y, P ? 48 : 66), t2 = mk('RACER', t2y, P ? 62 : 72);
     this.tweens.add({ targets: [t1, t2], scale: 1.04, duration: 900, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
-    this.add.text(W / 2, 252, 'Race across the rooftops and deliver the gifts before Christmas morning!', { fontFamily: FONT, fontSize: '19px', fontStyle: '600', color: '#ffffff', stroke: '#072540', strokeThickness: 4 }).setOrigin(0.5).setDepth(40);
-    const start = () => { if (this.started) return; this.started = true; Sound.init(); Sound.sfx('click'); Sound.startMusic(); resetRun(); this.scene.start('Play'); };
-    const b = button(this, W / 2, 304, 330, 58, 'CLICK or TAP to START', PINK, start).setDepth(41);
-    this.tweens.add({ targets: b, scale: 1.06, duration: 650, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
+    const tgY = t2y + (P ? 84 : 54);
+    this.add.text(W / 2, tgY, 'Race across the rooftops and deliver the gifts before Christmas morning!', { fontFamily: FONT, fontSize: (P ? 22 : 19) + 'px', fontStyle: '600', color: '#ffffff', stroke: '#072540', strokeThickness: 4, align: 'center', wordWrap: { width: W - 50 } }).setOrigin(0.5).setDepth(40);
+    const start = () => { if (this.started || this.blockStart) return; this.started = true; Sound.init(); Sound.sfx('click'); Sound.startMusic(); resetRun(); this.scene.start('Play'); };
+    const by = tgY + (P ? 96 : 52);
+    const b = button(this, W / 2, by, P ? W - 80 : 330, P ? 72 : 58, 'CLICK or TAP to START', PINK, start).setDepth(41);
+    this.tweens.add({ targets: b, scale: 1.05, duration: 650, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
     this.input.on('pointerdown', start);
     this.input.keyboard.on('keydown-SPACE', start); this.input.keyboard.on('keydown-ENTER', start);
-    const touch = this.sys.game.device.input.touch;
-    this.add.text(W / 2, 352, touch ? 'Use the on-screen  <  >  and JUMP buttons' : 'Move: Arrow keys or A / D     Jump: Space, Up or W     Sound: M', { fontFamily: FONT, fontSize: '16px', fontStyle: '600', color: '#cfe9ff', stroke: '#072540', strokeThickness: 4 }).setOrigin(0.5).setDepth(40);
-    this.add.text(W / 2, 378, 'High Score: ' + highScore(), { fontFamily: FONT, fontSize: '20px', fontStyle: '800', color: '#FFD34D', stroke: '#072540', strokeThickness: 5 }).setOrigin(0.5).setDepth(40);
-    this.add.text(W / 2, H - 12, 'An independent fan channel game by Mouse Secrets', { fontFamily: FONT, fontSize: '13px', fontStyle: '600', color: '#ffffff' }).setOrigin(0.5, 1).setAlpha(0.85).setDepth(60);
+    const hint = IS_TOUCH ? (P ? 'Use the < > and JUMP buttons\nat the bottom of the screen' : 'Use the on-screen  <  >  and JUMP buttons') : 'Move: Arrow keys or A / D     Jump: Space, Up or W     Sound: M';
+    this.add.text(W / 2, by + (P ? 78 : 48), hint, { fontFamily: FONT, fontSize: (P ? 19 : 16) + 'px', fontStyle: '600', color: '#cfe9ff', stroke: '#072540', strokeThickness: 4, align: 'center', wordWrap: { width: W - 40 } }).setOrigin(0.5).setDepth(40);
+    this.add.text(W / 2, by + (P ? 140 : 74), 'High Score: ' + highScore(), { fontFamily: FONT, fontSize: (P ? 26 : 20) + 'px', fontStyle: '800', color: '#FFD34D', stroke: '#072540', strokeThickness: 5 }).setOrigin(0.5).setDepth(40);
+    this.add.text(W / 2, H - 12 - (P ? LS.b : 0), 'An independent fan channel game by Mouse Secrets', { fontFamily: FONT, fontSize: (P ? 14 : 13) + 'px', fontStyle: '600', color: '#ffffff' }).setOrigin(0.5, 1).setAlpha(0.85).setDepth(60);
+    fsButton(this, W - 40, P ? T + 40 : 36);
     muteKey(this);
   }
   update(t, d) { this.sx += d * 0.06; this.bd.update(this.sx); }
@@ -505,15 +557,20 @@ class Play extends Phaser.Scene {
     const L = this.L = genLayout(cfg, rng(1000 + G.level * 7919));
     this.levelStartScore = G.score; this.levelStartSack = G.sack;
     this.timeLeft = cfg.time; this.ended = false; this.invuln = 0; this.coyote = 0; this.jumpBuf = 0; this.landT = 0; this.airT = 0; this.wasGround = false;
-    this.bd = buildBackdrop(this);
-    this.valley = this.add.tileSprite(0, H - 90, W, 90, 'valley').setOrigin(0).setScrollFactor(0).setDepth(5);
-    this.physics.world.setBounds(0, -300, L.length, H + 600);
+    G.phase = 'play';
+    // camY = world height shown at the very top of the screen (portrait phones show extra sky above the rooftops)
+    const GH = GAMEH(), LIFT = PORTRAIT ? 80 : 0;      // LIFT raises the rooftops a bit so the pit below them is visible too
+    this.camY = 540 - GH + LIFT; this.BW = this.camY + H;
+    this.bd = buildBackdrop(this, GH - 540 - LIFT);
+    this.valley = this.add.tileSprite(0, GH - LIFT - 90, W, 90, 'valley').setOrigin(0).setScrollFactor(0).setDepth(5);
+    if (H > GH - LIFT) this.add.rectangle(0, GH - LIFT - 1, W, H - GH + LIFT + 1, 0x1d2640).setOrigin(0).setScrollFactor(0).setDepth(4.9);
+    this.physics.world.setBounds(0, -2000, L.length, 4000);
     this.physics.world.setBoundsCollision(true, true, false, false);
     const R = rng(555 + G.level);
     this.roofZones = [];
     L.roofs.forEach(r => {
-      this.add.tileSprite(r.x, r.y, r.w, H - r.y + 4, 'wall').setOrigin(0).setDepth(10);
-      const z = this.add.zone(r.x + r.w / 2, r.y - 2 + (H - r.y + 2) / 2, r.w, H - r.y + 2);
+      this.add.tileSprite(r.x, r.y, r.w, this.BW - r.y + 4, 'wall').setOrigin(0).setDepth(10);
+      const z = this.add.zone(r.x + r.w / 2, r.y - 2 + (this.BW - r.y + 2) / 2, r.w, this.BW - r.y + 2);
       this.physics.add.existing(z, true); z.roof = r; this.roofZones.push(z);
       drawCap(this, r, R);
     });
@@ -556,7 +613,7 @@ class Play extends Phaser.Scene {
     this.physics.add.overlap(p, this.chimneys, (pl, ch) => this.deliver(ch));
     this.physics.add.overlap(p, this.goalZone, () => this.complete());
     // camera
-    const cam = this.cameras.main; cam.setBounds(0, 0, L.length, H); cam.startFollow(p, true, 0.12, 0.12); cam.setFollowOffset(-160, 0);
+    const cam = this.cameras.main; cam.setBounds(0, this.camY, L.length, H); cam.startFollow(p, true, 0.12, 0.12); cam.setFollowOffset(PORTRAIT ? -W * 0.2 : -160, 0); cam.setScroll(0, this.camY);
     // effects
     this.sparkle = this.add.particles(0, 0, 'spark', { lifespan: 650, speed: { min: 15, max: 55 }, scale: { start: 0.55, end: 0 }, alpha: { start: 1, end: 0 }, blendMode: 'ADD', tint: [0xffffff, CYAN, PINK, GOLD], emitting: false }).setDepth(25);
     this.burst = this.add.particles(0, 0, 'spark', { lifespan: 700, speed: { min: 80, max: 220 }, scale: { start: 0.8, end: 0 }, alpha: { start: 1, end: 0 }, blendMode: 'ADD', tint: [PINK, BLUE, CYAN, GOLD, 0xffffff], emitting: false }).setDepth(40);
@@ -622,7 +679,7 @@ class Play extends Phaser.Scene {
     this.time.delayedCall(1600, () => { G.score = this.levelStartScore; G.sack = this.levelStartSack; this.scene.stop('UI'); this.scene.restart(); });
   }
   gameOver(reason) {
-    this.ended = true; this.physics.pause(); this.player.setTint(0x8899ff);
+    this.ended = true; G.phase = 'over'; this.physics.pause(); this.player.setTint(0x8899ff);
     this.time.delayedCall(900, () => { Sound.sfx('over'); const isNew = saveHigh(); this.scene.launch('End', { type: 'over', reason, isNew }); this.scene.pause(); });
   }
   complete() {
@@ -634,6 +691,7 @@ class Play extends Phaser.Scene {
     this.burst.explode(40, this.goalZone.x, this.goalZone.y - 60);
     for (let i = 0; i < 10; i++) this.smoke.emitParticleAt(this.goalChimney.x, this.goalChimney.y, 1);
     const last = G.level === LEVELS.length - 1;
+    G.phase = last ? 'win' : 'level';
     this.time.delayedCall(1100, () => { const isNew = last ? saveHigh() : false; this.scene.launch('End', { type: last ? 'win' : 'level', giftBonus, timeBonus, isNew }); this.scene.pause(); });
   }
   update(time, delta) {
@@ -668,7 +726,7 @@ class Play extends Phaser.Scene {
     else if (Math.abs(p.body.velocity.x) > 40) { if (!p.anims.isPlaying) p.play('run'); p.anims.msPerFrame = 1000 / Math.max(8, Math.abs(p.body.velocity.x) / 22); }
     else { p.anims.stop(); p.setTexture('elf_idle'); }
     if (this.invuln > 0) this.invuln -= dt;
-    if (p.y > H + 60) this.fell();
+    if (p.y > 600) this.fell();
     // snowmen walk back and forth
     this.snowmen.children.iterate(s => { if (!s) return; if (s.x <= s.minX) { s.setVelocityX(s.spd); s.setFlipX(false); } else if (s.x >= s.maxX) { s.setVelocityX(-s.spd); s.setFlipX(true); } });
     // sparkles on gifts + chimney smoke
@@ -681,55 +739,87 @@ class Play extends Phaser.Scene {
 class UI extends Phaser.Scene {
   constructor() { super('UI'); }
   create() {
-    const play = this.play = this.scene.get('Play');
+    const play = this.play = this.scene.get('Play'), P = PORTRAIT, T = P ? LS.t : 0, GH = GAMEH();
     const panel = (x, y, w, h) => { const g = this.add.graphics(); g.fillStyle(0x0b1a33, 0.78); g.fillRoundedRect(x, y, w, h, 14); g.lineStyle(2, CYAN, 0.45); g.strokeRoundedRect(x, y, w, h, 14); };
     const st = (size, color) => ({ fontFamily: FONT, fontSize: size + 'px', fontStyle: '800', color: color || '#ffffff' });
-    panel(14, 12, 140, 62); this.add.image(48, 43, 'gift0').setScale(1.45);
-    this.giftTxt = this.add.text(76, 43, '0', st(34)).setOrigin(0, 0.5);
-    panel(W / 2 - 160, 10, 320, 66); this.add.image(W / 2 - 122, 43, 'clock');
-    this.add.text(W / 2 + 22, 28, 'Until Christmas Morning', st(17)).setOrigin(0.5);
-    this.timeTxt = this.add.text(W / 2 + 22, 56, '00:00', st(30)).setOrigin(0.5);
-    this.hearts = [0, 1, 2].map(i => this.add.image(W - 120 + i * 46, 40, 'heart').setScale(1.15));
-    this.scoreTxt = this.add.text(18, 84, '', st(19)).setShadow(2, 2, '#072540', 3, true, true);
-    this.add.text(18, 108, 'Level ' + (G.level + 1) + ': ' + LEVELS[G.level].name, st(15, '#04EDFB')).setShadow(2, 2, '#072540', 3, true, true);
-    wordmark(this, W / 2, H - 16, 15).setAlpha(0.9);
+    const lvl = 'Level ' + (G.level + 1) + ': ' + LEVELS[G.level].name;
+    if (P) {      // tall phone: gifts + hearts on the first row, clock on its own wide row, score and level under it
+      panel(12, T + 8, 108, 58); this.add.image(42, T + 37, 'gift0').setScale(1.35);
+      this.giftTxt = this.add.text(68, T + 37, '0', st(30)).setOrigin(0, 0.5);
+      this.hearts = [0, 1, 2].map(i => this.add.image(W - 12 - 17 - (2 - i) * 37, T + 37, 'heart'));
+      wordmark(this, W / 2 + 2, T + 37, 15).setAlpha(0.95);
+      const cx = W / 2 - 130; panel(cx, T + 74, 260, 58); this.add.image(cx + 32, T + 103, 'clock').setScale(0.95);
+      this.add.text(cx + 158, T + 90, 'Until Christmas Morning', st(15)).setOrigin(0.5);
+      this.timeTxt = this.add.text(cx + 158, T + 114, '00:00', st(28)).setOrigin(0.5);
+      this.scoreTxt = this.add.text(14, T + 144, '', st(20)).setShadow(2, 2, '#072540', 3, true, true);
+      this.add.text(14, T + 170, lvl, st(16, '#04EDFB')).setShadow(2, 2, '#072540', 3, true, true);
+      this.mx = W - 34; this.my = T + 160; fsButton(this, W - 82, T + 160);
+    } else {
+      panel(14, 12, 140, 62); this.add.image(48, 43, 'gift0').setScale(1.45);
+      this.giftTxt = this.add.text(76, 43, '0', st(34)).setOrigin(0, 0.5);
+      panel(W / 2 - 160, 10, 320, 66); this.add.image(W / 2 - 122, 43, 'clock');
+      this.add.text(W / 2 + 22, 28, 'Until Christmas Morning', st(17)).setOrigin(0.5);
+      this.timeTxt = this.add.text(W / 2 + 22, 56, '00:00', st(30)).setOrigin(0.5);
+      this.hearts = [0, 1, 2].map(i => this.add.image(W - 120 + i * 46, 40, 'heart').setScale(1.15));
+      this.scoreTxt = this.add.text(18, 84, '', st(19)).setShadow(2, 2, '#072540', 3, true, true);
+      this.add.text(18, 108, lvl, st(15, '#04EDFB')).setShadow(2, 2, '#072540', 3, true, true);
+      this.mx = W - 52; this.my = 114; fsButton(this, W - 104, 114);
+    }
+    if (!P) wordmark(this, W / 2, GH - 16, 15).setAlpha(0.9);
     // mute button
-    this.muteBtn = this.add.graphics(); this.muteZone = this.add.zone(W - 74, 92, 44, 44).setOrigin(0).setInteractive({ useHandCursor: true });
+    this.muteBtn = this.add.graphics(); this.muteZone = this.add.zone(this.mx - 22, this.my - 22, 44, 44).setOrigin(0).setInteractive({ useHandCursor: true });
     this.muteZone.on('pointerdown', () => { Sound.init(); Sound.toggleMute(); this.drawMute(); });
     this.drawMute(); muteKey(this); this.events.on('mutechange', () => this.drawMute());
-    // touch buttons (phones/tablets)
-    this.input.addPointer(2);
-    if (this.sys.game.device.input.touch) this.makeTouch();
+    // touch buttons (phones/tablets). We read every finger each frame, so holding RIGHT while tapping JUMP works.
+    this.input.addPointer(3);
+    this.btns = [];
+    if (IS_TOUCH) this.makeTouch();
     // level banner
-    this.banner(G.level === 0 ? 'Level 1: ' + LEVELS[0].name + '\nGrab gifts, drop them down chimneys!' : 'Level ' + (G.level + 1) + ': ' + LEVELS[G.level].name);
+    this.banner(G.level === 0 ? 'Level 1: ' + LEVELS[0].name + '\nGrab gifts, drop them down chimneys!' : lvl);
     play.events.on('banner', s => this.banner(s));
     this.events.once('shutdown', () => play.events.off('banner'));
   }
   banner(text) {
-    const t = this.add.text(W / 2, H / 2 - 60, text, { fontFamily: FONT, fontSize: '32px', fontStyle: '900', color: '#ffffff', stroke: '#FF00AB', strokeThickness: 8, align: 'center' }).setOrigin(0.5).setAlpha(0).setScale(0.7);
+    const t = this.add.text(W / 2, PORTRAIT ? GAMEH() * 0.34 : H / 2 - 60, text, { fontFamily: FONT, fontSize: (PORTRAIT ? 27 : 32) + 'px', fontStyle: '900', color: '#ffffff', stroke: '#FF00AB', strokeThickness: 8, align: 'center', wordWrap: { width: W - 40 } }).setOrigin(0.5).setAlpha(0).setScale(0.7);
     this.tweens.add({ targets: t, alpha: 1, scale: 1, duration: 300, ease: 'Back.easeOut', hold: 1700, yoyo: true, onComplete: () => t.destroy() });
   }
   drawMute() {
-    const g = this.muteBtn, x = W - 52, y = 114; g.clear();
+    const g = this.muteBtn, x = this.mx, y = this.my; g.clear();
     g.fillStyle(0x0b1a33, 0.78); g.fillCircle(x, y, 21); g.lineStyle(2, CYAN, 0.45); g.strokeCircle(x, y, 21);
     g.fillStyle(0xffffff, 1); g.fillRect(x - 11, y - 5, 6, 10); g.fillTriangle(x - 6, y - 5, x - 6, y + 5, x + 3, y - 11); g.fillTriangle(x - 6, y + 5, x + 3, y + 11, x + 3, y - 11);
     if (Sound.muted) { g.lineStyle(3, PINK, 1); g.lineBetween(x + 6, y - 6, x + 14, y + 6); g.lineBetween(x + 14, y - 6, x + 6, y + 6); }
     else { g.lineStyle(2.5, 0xffffff, 1); g.beginPath(); g.arc(x + 3, y, 7, -0.8, 0.8); g.strokePath(); g.beginPath(); g.arc(x + 3, y, 12, -0.8, 0.8); g.strokePath(); }
   }
   makeTouch() {
-    const mk = (x, y, r, label, key) => {
-      const g = this.add.graphics(); const draw = on => { g.clear(); g.fillStyle(on ? PINK : 0x0b1a33, on ? 0.7 : 0.45); g.fillCircle(x, y, r); g.lineStyle(3, 0xffffff, 0.7); g.strokeCircle(x, y, r); };
-      draw(false);
-      this.add.text(x, y, label, { fontFamily: FONT, fontSize: (key === 'jump' ? 22 : 34) + 'px', fontStyle: '900', color: '#ffffff' }).setOrigin(0.5);
-      const z = this.add.zone(x - r, y - r, r * 2, r * 2).setOrigin(0).setInteractive();
-      z.on('pointerdown', () => { TOUCH[key] = true; if (key === 'jump') TOUCH.jumpQueued = true; draw(true); });
-      const up = () => { TOUCH[key] = false; draw(false); };
-      z.on('pointerup', up); z.on('pointerout', up);
-    };
-    mk(78, H - 82, 50, '<', 'left'); mk(196, H - 82, 50, '>', 'right'); mk(W - 92, H - 92, 62, 'JUMP', 'jump');
+    const P = PORTRAIT;
+    if (P && BAND > 0) {      // subtle dark band so the thumb buttons never cover the action
+      const bg = this.add.graphics().setDepth(-5);
+      bg.fillStyle(0x040d1c, 0.62); bg.fillRect(0, H - BAND, W, BAND); bg.fillStyle(CYAN, 0.35); bg.fillRect(0, H - BAND, W, 2);
+    }
+    const cy = H - BAND / 2 - LS.b / 2;
+    const defs = P ? [{ k: 'left', x: 70, y: cy, r: 50, l: '<' }, { k: 'right', x: 182, y: cy, r: 50, l: '>' }, { k: 'jump', x: W - 94, y: cy, r: 74, l: 'JUMP' }]
+      : [{ k: 'left', x: 78, y: H - 82, r: 50, l: '<' }, { k: 'right', x: 196, y: H - 82, r: 50, l: '>' }, { k: 'jump', x: W - 92, y: H - 92, r: 62, l: 'JUMP' }];
+    defs.forEach(d => {
+      d.g = this.add.graphics(); d.on = null; this.drawBtn(d, false);
+      this.add.text(d.x, d.y, d.l, { fontFamily: FONT, fontSize: (d.k === 'jump' ? (P ? 30 : 22) : (P ? 46 : 34)) + 'px', fontStyle: '900', color: '#ffffff' }).setOrigin(0.5);
+      this.btns.push(d);
+    });
     this.events.once('shutdown', () => { TOUCH.left = TOUCH.right = TOUCH.jump = false; });
   }
+  drawBtn(d, on) {
+    if (d.on === on) return; d.on = on; const g = d.g; g.clear();
+    g.fillStyle(on ? PINK : 0x0b1a33, on ? 0.75 : 0.5); g.fillCircle(d.x, d.y, d.r); g.lineStyle(3, 0xffffff, on ? 0.95 : 0.7); g.strokeCircle(d.x, d.y, d.r);
+  }
+  pollTouch() {
+    const pts = []; for (const p of this.input.manager.pointers) if (p && p.isDown) pts.push(p);
+    const st = { left: false, right: false, jump: false };
+    for (const d of this.btns) for (const p of pts) { const dx = p.x - d.x, dy = p.y - d.y, rr = d.r * 1.25; if (dx * dx + dy * dy <= rr * rr) st[d.k] = true; }
+    if (st.jump && !TOUCH.jump) TOUCH.jumpQueued = true;
+    TOUCH.left = st.left; TOUCH.right = st.right; TOUCH.jump = st.jump;
+    for (const d of this.btns) this.drawBtn(d, st[d.k]);
+  }
   update() {
+    if (this.btns.length) this.pollTouch();
     const tl = Math.max(0, Math.ceil(this.play.timeLeft || 0));
     this.timeTxt.setText(String(Math.floor(tl / 60)).padStart(2, '0') + ':' + String(tl % 60).padStart(2, '0'));
     this.timeTxt.setColor(tl <= 10 ? '#FF5C8A' : '#ffffff');
@@ -742,10 +832,12 @@ class UI extends Phaser.Scene {
 class End extends Phaser.Scene {
   constructor() { super('End'); }
   create(data) {
+    G.phase = data.type;
+    const P = PORTRAIT, pw = P ? W - 28 : 580, ph = P ? 520 : 380, px = W / 2 - pw / 2, py = P ? Math.round(GAMEH() / 2 - ph / 2) : 80;
     this.add.rectangle(0, 0, W, H, 0x000000, 0.45).setOrigin(0);
-    const g = this.add.graphics(); g.fillStyle(NAVY, 0.95); g.fillRoundedRect(W / 2 - 290, 80, 580, 380, 26); g.lineStyle(5, PINK, 1); g.strokeRoundedRect(W / 2 - 290, 80, 580, 380, 26);
-    g.lineStyle(2, CYAN, 0.6); g.strokeRoundedRect(W / 2 - 280, 90, 560, 360, 20);
-    const st = (size, color, weight) => ({ fontFamily: FONT, fontSize: size + 'px', fontStyle: weight || '800', color: color || '#ffffff', align: 'center' });
+    const g = this.add.graphics(); g.fillStyle(NAVY, 0.95); g.fillRoundedRect(px, py, pw, ph, 26); g.lineStyle(5, PINK, 1); g.strokeRoundedRect(px, py, pw, ph, 26);
+    g.lineStyle(2, CYAN, 0.6); g.strokeRoundedRect(px + 10, py + 10, pw - 20, ph - 20, 20);
+    const st = (size, color, weight) => ({ fontFamily: FONT, fontSize: size + 'px', fontStyle: weight || '800', color: color || '#ffffff', align: 'center', wordWrap: { width: pw - (P ? 44 : 70) } });
     let title, lines, btn, next;
     if (data.type === 'level') {
       title = 'Level Complete!';
@@ -760,16 +852,21 @@ class End extends Phaser.Scene {
       lines = [data.reason === 'time' ? 'Christmas morning came too soon!' : 'Out of hearts! The elf needs a cocoa break.', 'Score: ' + G.score, 'Gifts delivered: ' + G.delivered, data.isNew ? 'NEW HIGH SCORE!' : 'High Score: ' + highScore()];
       btn = 'PLAY AGAIN'; next = () => { resetRun(); this.go(); };
     }
-    const tt = this.add.text(W / 2, 140, title, st(50, '#ffffff', '900')).setOrigin(0.5).setStroke('#FF00AB', 9).setShadow(4, 5, '#00ABFF', 0, true, false);
+    const tt = this.add.text(W / 2, py + (P ? 80 : 60), title, st(P ? 35 : 50, '#ffffff', '900')).setOrigin(0.5).setStroke('#FF00AB', 9).setShadow(4, 5, '#00ABFF', 0, true, false);
     this.tweens.add({ targets: tt, scale: 1.06, duration: 700, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
-    lines.forEach((l, i) => this.add.text(W / 2, 205 + i * 36, l, st(i === 2 ? 26 : 20, l.indexOf('HIGH') >= 0 ? '#FFD34D' : i === 2 ? '#04EDFB' : '#ffffff')).setOrigin(0.5));
-    this.add.text(W / 2, 440, 'An independent fan channel game by Mouse Secrets', st(12, '#cfe9ff', '600')).setOrigin(0.5).setAlpha(0.8);
+    let yy = py + 150;
+    lines.forEach((l, i) => {
+      const col = l.indexOf('HIGH') >= 0 ? '#FFD34D' : i === 2 ? '#04EDFB' : '#ffffff';
+      if (P) { const t = this.add.text(W / 2, yy, l, st(i === 2 ? 28 : 21, col)).setOrigin(0.5, 0); yy += t.height + 14; }
+      else this.add.text(W / 2, 205 + i * 36, l, st(i === 2 ? 26 : 20, col)).setOrigin(0.5);
+    });
+    this.add.text(W / 2, py + ph - 22, 'An independent fan channel game by Mouse Secrets', st(P ? 13 : 12, '#cfe9ff', '600')).setOrigin(0.5).setAlpha(0.8);
     let ready = false; this.time.delayedCall(700, () => ready = true);
     const go = () => { if (!ready) return; ready = false; Sound.sfx('click'); next(); };
-    button(this, W / 2, 392, 260, 54, btn, data.type === 'over' ? BLUE : PINK, go);
+    button(this, W / 2, P ? py + ph - 92 : 392, P ? pw - 90 : 260, P ? 72 : 54, btn, data.type === 'over' ? BLUE : PINK, go);
     this.input.keyboard.on('keydown-SPACE', go); this.input.keyboard.on('keydown-ENTER', go);
     if (data.type !== 'over') {
-      const conf = this.add.particles(0, 0, 'spark', { x: { min: W / 2 - 280, max: W / 2 + 280 }, y: 80, lifespan: 2200, speedY: { min: 60, max: 160 }, speedX: { min: -40, max: 40 }, rotate: { min: 0, max: 360 }, scale: { start: 0.7, end: 0.2 }, tint: [PINK, BLUE, CYAN, GOLD], frequency: 60 });
+      const conf = this.add.particles(0, 0, 'spark', { x: { min: px + 20, max: px + pw - 20 }, y: py, lifespan: 2200, speedY: { min: 60, max: 160 }, speedX: { min: -40, max: 40 }, rotate: { min: 0, max: 360 }, scale: { start: 0.7, end: 0.2 }, tint: [PINK, BLUE, CYAN, GOLD], frequency: 60 });
       this.time.delayedCall(2500, () => conf.stop());
     }
   }
@@ -782,12 +879,40 @@ function boot() {
     type: Phaser.AUTO, parent: 'game', width: W, height: H, backgroundColor: '#072540',
     scale: { mode: Phaser.Scale.FIT, autoCenter: Phaser.Scale.CENTER_BOTH },
     physics: { default: 'arcade', arcade: { gravity: { y: 0 }, debug: false } },
-    audio: { noAudio: true }, input: { activePointers: 3 },
+    audio: { noAudio: true }, input: { activePointers: 4 },
     scene: [Boot, Title, Play, UI, End]
   });
   window.ELF_STATE = G;
 }
-Promise.race([document.fonts ? document.fonts.load('900 40px Outfit') : Promise.resolve(), new Promise(r => setTimeout(r, 1500))]).then(boot, boot);
+// Keep phones from scrolling, bouncing or zooming while playing
+['touchmove', 'gesturestart', 'gesturechange', 'gestureend', 'dblclick', 'contextmenu'].forEach(ev => document.addEventListener(ev, e => e.preventDefault(), { passive: false }));
+// Turning the phone (or a big change in screen shape) rebuilds the game at the new shape and drops you back into your level.
+let resizeTimer = 0, rebuilding = false;
+function onResize() {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => {
+    if (rebuilding || !window.ELF_GAME) return;
+    const o = calcLayout();
+    const oldAspect = H / W, newAspect = o.H / o.W;
+    if (o.PORTRAIT === PORTRAIT && Math.abs(newAspect - oldAspect) / oldAspect < 0.06) return;   // tiny change (e.g. browser bar): the picture just rescales
+    rebuild(o);
+  }, 300);
+}
+function rebuild(o) {
+  rebuilding = true;
+  const g = window.ELF_GAME;
+  try {
+    if (G.phase === 'play') { const p = g.scene.getScene('Play'); if (p && p.levelStartScore !== undefined) { G.score = p.levelStartScore; G.sack = p.levelStartSack; } G.inRun = true; }
+    else if (G.phase === 'level') { G.level++; G.inRun = true; }
+    else G.inRun = false;
+    TOUCH.left = TOUCH.right = TOUCH.jump = TOUCH.jumpQueued = false;
+    g.destroy(true);
+  } catch (e) {}
+  setTimeout(() => { const el = document.getElementById('game'); if (el) el.innerHTML = ''; applyLayout(o); boot(); rebuilding = false; }, 120);
+}
+window.addEventListener('resize', onResize);
+window.addEventListener('orientationchange', onResize);
+Promise.race([document.fonts ? document.fonts.load('900 40px Outfit') : Promise.resolve(), new Promise(r => setTimeout(r, 1500))]).then(() => { applyLayout(calcLayout()); boot(); }, () => { applyLayout(calcLayout()); boot(); });
 </script>
 </body>
 </html>
