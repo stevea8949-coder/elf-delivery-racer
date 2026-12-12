@@ -1,0 +1,793 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Elf Delivery Racer · Mouse Secrets</title>
+<meta name="description" content="Elf Delivery Racer: race across snowy rooftops and deliver the gifts before Christmas morning! A free browser game by Mouse Secrets.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Outfit:wght@600;800;900&display=swap" rel="stylesheet">
+<style>
+  html,body{margin:0;height:100%;background:#072540;overflow:hidden;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
+  #game{position:fixed;inset:0}
+  canvas{display:block}
+</style>
+<script src="https://cdn.jsdelivr.net/npm/phaser@3.80.1/dist/phaser.min.js"></script>
+</head>
+<body>
+<div id="game"></div>
+<script>
+'use strict';
+/* =========================================================
+   ELF DELIVERY RACER  -  a Mouse Secrets Christmas game
+   Everything (art + music) is made by code below. No files.
+   ========================================================= */
+
+// ---------- 1. SETTINGS: size, brand colors, levels ----------
+const W = 960, H = 540;                        // 16:9 game screen
+const PINK = 0xFF00AB, BLUE = 0x00ABFF, CYAN = 0x04EDFB, NAVY = 0x072540, GOLD = 0xFFD34D;
+const FONT = 'Outfit, "Trebuchet MS", Arial, sans-serif';
+const HS_KEY = 'elfDeliveryRacer.highScore', MUTE_KEY = 'elfDeliveryRacer.muted';
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : v; } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+};
+// Each level is longer, with bigger gaps and more hazards.
+const LEVELS = [
+  { name: 'Village Rooftops',   length: 4200, time: 80,  gapMin: 70,  gapMax: 120, dy: 50, spike: 0.30, snowmen: 1, snowSpeed: 45 },
+  { name: 'Frosty Hills',       length: 5600, time: 95,  gapMin: 85,  gapMax: 140, dy: 65, spike: 0.45, snowmen: 2, snowSpeed: 55 },
+  { name: 'Icicle Alley',       length: 7000, time: 110, gapMin: 95,  gapMax: 155, dy: 75, spike: 0.60, snowmen: 3, snowSpeed: 65 },
+  { name: 'Christmas Eve Dash', length: 8600, time: 125, gapMin: 105, gapMax: 170, dy: 80, spike: 0.70, snowmen: 5, snowSpeed: 75 }
+];
+// Player physics (tuned so every gap can be cleared with a normal jump)
+const SPEED = 275, JUMP = 660, GRAVITY = 1500;
+
+// The current run: level, score, lives, gifts in the sack
+const G = { level: 0, score: 0, lives: 3, sack: 0, delivered: 0 };
+function resetRun() { G.level = 0; G.score = 0; G.lives = 3; G.sack = 0; G.delivered = 0; }
+function highScore() { return parseInt(store.get(HS_KEY, '0'), 10) || 0; }
+function saveHigh() { const isNew = G.score > highScore(); if (isNew) store.set(HS_KEY, String(G.score)); return isNew; }
+// Touch buttons write into this
+const TOUCH = { left: false, right: false, jump: false, jumpQueued: false };
+// Repeatable random numbers so each level is the same every time you play it
+function rng(seed) { return function () { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+
+// ---------- 2. MUSIC & SOUND (Web Audio synth, no audio files) ----------
+const Sound = {
+  ctx: null, muted: store.get(MUTE_KEY, '0') === '1', playing: false, timer: null, step: 0, nextTime: 0,
+  init() {
+    if (this.ctx) { if (this.ctx.state === 'suspended') this.ctx.resume(); return; }
+    const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+    const c = this.ctx = new AC();
+    this.master = c.createGain(); this.master.gain.value = this.muted ? 0 : 0.8;
+    const comp = c.createDynamicsCompressor(); comp.threshold.value = -14; comp.ratio.value = 4;
+    this.master.connect(comp); comp.connect(c.destination);
+    this.musicBus = c.createGain(); this.musicBus.gain.value = 0.5; this.musicBus.connect(this.master);
+    this.sfxBus = c.createGain(); this.sfxBus.gain.value = 0.7; this.sfxBus.connect(this.master);
+    // big hall reverb made from fading noise
+    const len = Math.floor(c.sampleRate * 2.6), ir = c.createBuffer(2, len, c.sampleRate);
+    for (let ch = 0; ch < 2; ch++) { const d = ir.getChannelData(ch); for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 2.5); }
+    this.verb = c.createConvolver(); this.verb.buffer = ir;
+    const wet = c.createGain(); wet.gain.value = 0.35; this.verb.connect(wet); wet.connect(this.musicBus);
+    this.dry = c.createGain(); this.dry.connect(this.musicBus);
+    this.noise = c.createBuffer(1, c.sampleRate, c.sampleRate);
+    const nd = this.noise.getChannelData(0); for (let i = 0; i < nd.length; i++) nd[i] = Math.random() * 2 - 1;
+  },
+  setMuted(m) {
+    this.muted = m; store.set(MUTE_KEY, m ? '1' : '0');
+    if (this.master) { const t = this.ctx.currentTime; this.master.gain.cancelScheduledValues(t); this.master.gain.setTargetAtTime(m ? 0 : 0.8, t, 0.05); }
+  },
+  toggleMute() { this.setMuted(!this.muted); return this.muted; },
+  hz(m) { return 440 * Math.pow(2, (m - 69) / 12); },
+  out(node, verbAmt) { node.connect(this.dry); if (verbAmt) { const s = this.ctx.createGain(); s.gain.value = verbAmt; node.connect(s); s.connect(this.verb); } },
+  env(g, t, a, peak, hold, rel) { g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(peak, t + a); g.gain.setValueAtTime(peak, t + a + hold); g.gain.exponentialRampToValueAtTime(0.0001, t + a + hold + rel); },
+  // instruments
+  bell(m, t, v) {
+    const c = this.ctx, g = c.createGain(); this.env(g, t, 0.004, v, 0.02, 0.9);
+    [[1, 1, 'triangle'], [2, 0.35, 'sine'], [3.01, 0.12, 'sine']].forEach(([r, a, type]) => {
+      const o = c.createOscillator(); o.type = type; o.frequency.value = this.hz(m) * r;
+      const og = c.createGain(); og.gain.value = a; o.connect(og); og.connect(g); o.start(t); o.stop(t + 1.1);
+    });
+    this.out(g, 0.5);
+  },
+  strings(m, t, dur, v) {   // detuned saw "string section"
+    const c = this.ctx, f = c.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = 2200; f.Q.value = 0.7;
+    const g = c.createGain(); this.env(g, t, 0.25, v, Math.max(0, dur - 0.25), 0.5); f.connect(g);
+    for (const d of [-9, 0, 8]) { const o = c.createOscillator(); o.type = 'sawtooth'; o.frequency.value = this.hz(m); o.detune.value = d; o.connect(f); o.start(t); o.stop(t + dur + 0.6); }
+    this.out(g, 0.6);
+  },
+  choir(m, t, dur, v) {     // saws + vibrato through "aah" vowel formant filters
+    const c = this.ctx, src = c.createGain();
+    const lfo = c.createOscillator(); lfo.frequency.value = 5.2; const lg = c.createGain(); lg.gain.value = 7; lfo.connect(lg);
+    for (const d of [-7, 6]) { const o = c.createOscillator(); o.type = 'sawtooth'; o.frequency.value = this.hz(m); o.detune.value = d; lg.connect(o.detune); o.connect(src); o.start(t); o.stop(t + dur + 0.8); }
+    lfo.start(t); lfo.stop(t + dur + 0.8);
+    const g = c.createGain(); this.env(g, t, 0.35, v, Math.max(0, dur - 0.35), 0.6);
+    for (const [fq, q, a] of [[800, 7, 1], [1150, 8, 0.6], [2900, 10, 0.25]]) {
+      const bp = c.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = fq; bp.Q.value = q;
+      const bg = c.createGain(); bg.gain.value = a * 3.2; src.connect(bp); bp.connect(bg); bg.connect(g);
+    }
+    this.out(g, 0.8);
+  },
+  bass(m, t, dur, v) {
+    const c = this.ctx, f = c.createBiquadFilter(); f.type = 'lowpass'; f.frequency.setValueAtTime(900, t); f.frequency.exponentialRampToValueAtTime(250, t + dur);
+    const g = c.createGain(); this.env(g, t, 0.01, v, dur * 0.6, dur * 0.4); f.connect(g);
+    const o = c.createOscillator(); o.type = 'sawtooth'; o.frequency.value = this.hz(m); o.connect(f);
+    const s = c.createOscillator(); s.type = 'sine'; s.frequency.value = this.hz(m - 12); const sg = c.createGain(); sg.gain.value = 0.8; s.connect(sg); sg.connect(g);
+    o.start(t); s.start(t); o.stop(t + dur + 0.1); s.stop(t + dur + 0.1); this.out(g, 0.1);
+  },
+  kick(t, v) {
+    const c = this.ctx, o = c.createOscillator(); o.type = 'sine'; o.frequency.setValueAtTime(140, t); o.frequency.exponentialRampToValueAtTime(42, t + 0.18);
+    const g = c.createGain(); this.env(g, t, 0.002, v, 0.03, 0.25); o.connect(g); o.start(t); o.stop(t + 0.35); this.out(g, 0.08);
+  },
+  noiseHit(t, v, type, freq, rel, bus) {
+    const c = this.ctx, n = c.createBufferSource(); n.buffer = this.noise;
+    const f = c.createBiquadFilter(); f.type = type; f.frequency.value = freq; f.Q.value = 0.8;
+    const g = c.createGain(); this.env(g, t, 0.002, v, 0.01, rel); n.connect(f); f.connect(g);
+    n.start(t); n.stop(t + rel + 0.1);
+    if (bus) g.connect(bus); else this.out(g, 0.3);
+  },
+  // The song: a "Carol of the Bells"-style ostinato (public-domain Ukrainian carol "Shchedryk")
+  // over a descending G minor bass, then choir and strings join for an epic build. 24 bars, loops.
+  startMusic() {
+    if (!this.ctx || this.playing) return;
+    this.playing = true; this.step = 0; this.nextTime = this.ctx.currentTime + 0.1;
+    const tick = () => {
+      if (!this.playing) return;
+      const now = this.ctx.currentTime;
+      if (this.nextTime < now - 0.1) this.nextTime = now + 0.05;       // skip ahead after the tab was hidden
+      while (this.nextTime < now + 0.25) { this.schedule(this.step, this.nextTime); this.nextTime += 0.2; this.step++; }
+      this.timer = setTimeout(tick, 50);
+    };
+    tick();
+  },
+  stopMusic() { this.playing = false; clearTimeout(this.timer); },
+  schedule(step, t) {
+    const E = 0.2;                                   // one eighth note
+    const bar = Math.floor(step / 6) % 24, s = step % 6;
+    const sec = bar < 8 ? 0 : bar < 16 ? 1 : 2;      // A: bells, B: + choir, C: epic
+    const pair = Math.floor(bar / 2) % 4;
+    const chords = [[55, 58, 62], [53, 57, 60], [51, 55, 58], [50, 54, 57]];  // Gm, F, Eb, D
+    const roots = [43, 41, 39, 38];
+    const ost = { 0: 70, 2: 69, 3: 70, 4: 67 };      // Bb A Bb G  (the famous 4-note bell pattern)
+    if (ost[s] !== undefined) { this.bell(ost[s], t, 0.15); if (sec === 2) this.bell(ost[s] + 12, t, 0.07); }
+    if (s === 0 || s === 3) this.bass(roots[pair], t, E * 2.6, bar < 4 ? 0.1 : 0.16);
+    if (s === 0 && bar % 2 === 0 && (sec > 0 || bar >= 4)) chords[pair].forEach(m => this.strings(m, t, E * 12 - 0.1, 0.04));
+    if (s === 0 && sec === 1) this.choir([74, 74, 72, 72, 70, 67, 69, 66][bar - 8], t, E * 6 - 0.05, 0.11);
+    if (s === 0 && sec === 2) { const mel = [74, 79, 77, 72, 75, 70, 74, 78][bar - 16]; this.strings(mel, t, E * 6 - 0.05, 0.055); this.choir(mel - 12, t, E * 6 - 0.05, 0.09); }
+    // driving beat + sleigh-bell hats
+    this.noiseHit(t, s % 2 === 0 ? 0.05 : 0.03, 'highpass', 7000, 0.05);
+    if (s === 0) this.kick(t, 0.5);
+    if (bar >= 4) { if (s === 3) this.kick(t, 0.4); if (s === 4) this.noiseHit(t, 0.18, 'bandpass', 1900, 0.16); }
+    if (sec === 2) { if (s === 2 || s === 5) this.kick(t, 0.3); if (s === 5 && bar % 2 === 1) this.noiseHit(t, 0.12, 'bandpass', 1900, 0.16); }
+  },
+  sfx(type) {
+    if (!this.ctx) return;
+    const c = this.ctx, t = c.currentTime;
+    const tone = (wave, f1, f2, dur, v, delay = 0) => {
+      const o = c.createOscillator(); o.type = wave; o.frequency.setValueAtTime(f1, t + delay); o.frequency.exponentialRampToValueAtTime(f2, t + delay + dur);
+      const g = c.createGain(); g.gain.setValueAtTime(0.0001, t + delay); g.gain.linearRampToValueAtTime(v, t + delay + 0.01); g.gain.exponentialRampToValueAtTime(0.0001, t + delay + dur);
+      o.connect(g); g.connect(this.sfxBus); o.start(t + delay); o.stop(t + delay + dur + 0.05);
+    };
+    if (type === 'jump') tone('square', 320, 720, 0.14, 0.06);
+    else if (type === 'collect') { tone('triangle', 1318, 1320, 0.12, 0.16); tone('triangle', 1760, 1762, 0.22, 0.16, 0.07); }
+    else if (type === 'deliver') [1047, 1319, 1568, 2093].forEach((f, i) => tone('triangle', f, f * 1.001, 0.25, 0.13, i * 0.06));
+    else if (type === 'stomp') { tone('square', 520, 140, 0.18, 0.09); this.noiseHit(t, 0.15, 'lowpass', 1200, 0.15, this.sfxBus); }
+    else if (type === 'hit') { tone('sawtooth', 320, 60, 0.4, 0.14); this.noiseHit(t, 0.25, 'lowpass', 900, 0.3, this.sfxBus); }
+    else if (type === 'level') [67, 71, 74, 79, 74, 79, 83].forEach((m, i) => tone('triangle', this.hz(m + 5), this.hz(m + 5) * 1.001, i === 6 ? 0.8 : 0.18, 0.14, i * 0.12));
+    else if (type === 'over') [72, 70, 67, 62].forEach((m, i) => tone('triangle', this.hz(m), this.hz(m) * 0.98, 0.35, 0.13, i * 0.22));
+    else if (type === 'click') tone('triangle', 880, 1200, 0.08, 0.1);
+  }
+};
+
+// ---------- 3. ART: every picture is drawn with code ----------
+function tex(scene, key, w, h, draw) { const g = scene.make.graphics({ x: 0, y: 0, add: false }); draw(g); g.generateTexture(key, w, h); g.destroy(); }
+
+// Elf poses (legs/arms are lines from hip/shoulder to foot/hand)
+const ELF = {
+  idle: { legs: [[27, 45, 28, 59], [22, 45, 21, 59]], arms: [[30, 31, 32, 41], [21, 31, 19, 40]] },
+  r0:   { legs: [[27, 45, 35, 56], [22, 45, 13, 56]], arms: [[30, 31, 24, 40], [21, 31, 31, 37]] },
+  r1:   { legs: [[27, 45, 28, 59], [22, 45, 18, 52]], arms: [[30, 31, 29, 41], [21, 31, 22, 40]], by: -1 },
+  r2:   { legs: [[27, 45, 18, 56], [22, 45, 31, 57]], arms: [[30, 31, 36, 37], [21, 31, 15, 39]] },
+  r3:   { legs: [[27, 45, 32, 52], [22, 45, 22, 59]], arms: [[30, 31, 31, 41], [21, 31, 20, 40]], by: -1 },
+  jump: { legs: [[27, 45, 34, 52], [22, 45, 15, 53]], arms: [[30, 31, 37, 22], [21, 31, 14, 22]] },
+  fall: { legs: [[27, 45, 31, 58], [22, 45, 17, 57]], arms: [[30, 31, 39, 28], [21, 31, 11, 28]] },
+  land: { legs: [[28, 48, 34, 59], [22, 48, 14, 59]], arms: [[30, 34, 37, 41], [21, 34, 14, 41]], by: 3 }
+};
+function drawElf(g, f) {
+  const by = f.by || 0;
+  const leg = (l, c) => { g.lineStyle(7, c, 1); g.lineBetween(l[0], l[1], l[2], l[3]); g.fillStyle(0x8a1f2b, 1); g.fillEllipse(l[2] + 2, l[3] + 1, 12, 6); g.fillStyle(GOLD, 1); g.fillCircle(l[2] + 8, l[3] - 1, 1.8); };
+  const arm = (a, c) => { g.lineStyle(6, c, 1); g.lineBetween(a[0], a[1], a[2], a[3]); g.fillStyle(0xFFD2AE, 1); g.fillCircle(a[2], a[3], 3.3); };
+  leg(f.legs[1], 0x1c7a3a); arm(f.arms[1], 0xa82a2a);
+  g.fillStyle(0x7a4a22, 1); g.fillCircle(12, 30 + by, 11.5); g.fillStyle(0x9b6534, 1); g.fillCircle(10, 27 + by, 6);   // gift sack
+  g.fillStyle(0x5e3818, 1); g.fillRect(16, 20 + by, 6, 4);
+  g.fillStyle(0xD8303A, 1); g.fillRoundedRect(17, 26 + by, 17, 20, 6);                                                // tunic
+  g.fillStyle(0x2E9E4F, 1); g.fillTriangle(16, 26 + by, 35, 26 + by, 25.5, 34 + by);                                   // collar
+  g.fillStyle(0x222222, 1); g.fillRect(17, 39 + by, 17, 3.5); g.fillStyle(GOLD, 1); g.fillRect(23.5, 38.5 + by, 4.5, 4.5); // belt
+  leg(f.legs[0], 0x2EA352);
+  g.fillStyle(0xFFD2AE, 1); g.fillTriangle(20, 15 + by, 10, 9 + by, 21, 21 + by); g.fillCircle(27, 18 + by, 8.5);       // ear + head
+  g.fillStyle(0xF2B38F, 1); g.fillCircle(35, 19 + by, 2.2);
+  g.fillStyle(0x1b1b1b, 1); g.fillCircle(31, 16 + by, 1.8);
+  g.fillStyle(0xff8fb0, 0.8); g.fillCircle(30, 21 + by, 2.2);
+  g.lineStyle(1.5, 0x7a2e1e, 1); g.beginPath(); g.arc(30, 20 + by, 3.2, 0.3, 1.9, false); g.strokePath();
+  g.fillStyle(0xD8303A, 1); g.fillTriangle(18, 12 + by, 37, 12 + by, 7, 3 + by);                                     // hat
+  g.fillStyle(0x2E9E4F, 1); g.fillRoundedRect(17, 9 + by, 22, 5.5, 2.5);
+  g.fillStyle(PINK, 1); g.fillCircle(7, 4 + by, 3.8);
+  arm(f.arms[0], 0xD8303A);
+}
+function drawSnowman(g, armsUp) {
+  const o = 4;
+  g.lineStyle(3, 0x6b4220, 1);
+  g.lineBetween(13, 30 + o, 2, (armsUp ? 19 : 26) + o); g.lineBetween(33, 30 + o, 44, (armsUp ? 26 : 19) + o);
+  g.fillStyle(0xcfe3f7, 1); g.fillCircle(23, 50 + o, 15); g.fillStyle(0xffffff, 1); g.fillCircle(22, 49 + o, 14);
+  g.fillStyle(0xcfe3f7, 1); g.fillCircle(23, 30 + o, 11); g.fillStyle(0xffffff, 1); g.fillCircle(22, 29 + o, 10);
+  g.fillStyle(0xcfe3f7, 1); g.fillCircle(23, 15 + o, 9); g.fillStyle(0xffffff, 1); g.fillCircle(22, 14 + o, 8.3);
+  g.fillStyle(0x1b1b1b, 1); g.fillCircle(20, 13 + o, 1.6); g.fillCircle(27, 13 + o, 1.6); g.fillCircle(23, 29 + o, 1.6); g.fillCircle(23, 35 + o, 1.6); g.fillCircle(23, 45 + o, 1.8);
+  g.fillStyle(0xff8a1f, 1); g.fillTriangle(25, 15 + o, 25, 19 + o, 35, 17.5 + o);
+  g.fillStyle(PINK, 1); g.fillRoundedRect(13, 21 + o, 20, 5, 2); g.fillRect(26, 23 + o, 5, 11);
+  g.fillStyle(CYAN, 1); g.fillRect(26, 28 + o, 5, 2);
+  g.fillStyle(PINK, 1); g.beginPath(); g.arc(23, 10 + o, 9, Math.PI, 0, false); g.closePath(); g.fillPath();
+  g.fillStyle(0xffffff, 1); g.fillRect(13.5, 8 + o, 19, 3); g.fillCircle(23, 0 + o, 3.2);
+}
+function drawGift(g, body, rib) {
+  g.fillStyle(body, 1); g.fillRoundedRect(2, 10, 26, 20, 3);
+  g.fillStyle(0xffffff, 0.25); g.fillRect(4, 13, 6, 15);
+  g.fillStyle(rib, 1); g.fillRect(12.5, 10, 5, 20); g.fillRect(2, 18, 26, 4);
+  g.fillStyle(body, 1); g.fillRoundedRect(0, 7, 30, 7, 2); g.fillStyle(0x000000, 0.15); g.fillRect(1, 12, 28, 2);
+  g.fillStyle(rib, 1); g.fillRect(12.5, 7, 5, 7);
+  g.fillEllipse(9, 5, 11, 7); g.fillEllipse(21, 5, 11, 7); g.fillStyle(0xffffff, 0.5); g.fillCircle(15, 5, 2.5);
+}
+function softCircle(g, cx, r, color, step, a) { for (let i = r; i > 2; i -= step) { g.fillStyle(color, a); g.fillCircle(cx, cx, i); } }
+
+function makeTextures(scene) {
+  for (const k in ELF) tex(scene, 'elf_' + k, 48, 64, g => drawElf(g, ELF[k]));
+  tex(scene, 'snowman0', 46, 70, g => drawSnowman(g, false));
+  tex(scene, 'snowman1', 46, 70, g => drawSnowman(g, true));
+  tex(scene, 'gift0', 30, 30, g => drawGift(g, 0xFF2BB8, CYAN));
+  tex(scene, 'gift1', 30, 30, g => drawGift(g, 0x1E8BFF, 0xFF5CC8));
+  tex(scene, 'gift2', 30, 30, g => drawGift(g, 0x10C9DA, PINK));
+  tex(scene, 'glow', 128, 128, g => softCircle(g, 64, 64, 0xffffff, 4, 0.035));
+  tex(scene, 'smoke', 48, 48, g => softCircle(g, 24, 24, 0xdfe6f2, 3, 0.09));
+  tex(scene, 'flake', 10, 10, g => { g.fillStyle(0xffffff, 0.5); g.fillCircle(5, 5, 5); g.fillStyle(0xffffff, 1); g.fillCircle(5, 5, 3); });
+  tex(scene, 'spark', 24, 24, g => { g.fillStyle(0xffffff, 1); g.fillTriangle(12, 0, 9, 12, 15, 12); g.fillTriangle(12, 24, 9, 12, 15, 12); g.fillTriangle(0, 12, 12, 9, 12, 15); g.fillTriangle(24, 12, 12, 9, 12, 15); g.fillCircle(12, 12, 3); });
+  tex(scene, 'heart', 34, 31, g => { g.fillStyle(0xE8283F, 1); g.fillCircle(10, 10, 9); g.fillCircle(24, 10, 9); g.fillTriangle(1.4, 13, 32.6, 13, 17, 30); g.fillStyle(0xffffff, 0.6); g.fillCircle(8, 7, 3); });
+  tex(scene, 'heartEmpty', 34, 31, g => { g.fillStyle(0x3a4560, 1); g.fillCircle(10, 10, 9); g.fillCircle(24, 10, 9); g.fillTriangle(1.4, 13, 32.6, 13, 17, 30); });
+  tex(scene, 'clock', 44, 44, g => {
+    g.fillStyle(0x2b2f45, 1); g.fillCircle(22, 22, 21); g.fillStyle(0xfff6dc, 1); g.fillCircle(22, 22, 17);
+    g.fillStyle(0x2b2f45, 1); for (let i = 0; i < 12; i++) { const a = i / 12 * Math.PI * 2; g.fillCircle(22 + Math.cos(a) * 14, 22 + Math.sin(a) * 14, 1.2); }
+    g.lineStyle(3, NAVY, 1); g.lineBetween(22, 22, 22, 10); g.lineStyle(2.5, NAVY, 1); g.lineBetween(22, 22, 30, 25); g.fillCircle(22, 22, 2);
+  });
+  tex(scene, 'moon', 124, 124, g => {
+    g.fillStyle(0xfff1bf, 1); g.fillCircle(62, 62, 58);
+    g.fillStyle(0xeedc9c, 0.7); g.fillCircle(42, 48, 10); g.fillCircle(78, 80, 13); g.fillCircle(70, 36, 6); g.fillCircle(40, 86, 7); g.fillCircle(92, 55, 5);
+  });
+  tex(scene, 'spike', 44, 34, g => {
+    const sp = (x, w, h) => { g.fillStyle(0x6fd3f5, 1); g.fillTriangle(x - w / 2, 34, x + w / 2, 34, x, 34 - h); g.fillStyle(0xd9f8ff, 1); g.fillTriangle(x - w / 2 + 2, 34, x, 34, x, 34 - h + 3); };
+    sp(10, 14, 22); sp(34, 14, 24); sp(22, 18, 34);
+  });
+  tex(scene, 'chimney', 40, 58, g => {
+    g.fillStyle(0x7a3024, 1); g.fillRect(4, 14, 32, 44);
+    g.fillStyle(0xa84b36, 1);
+    for (let r = 0, y = 18; y < 56; y += 8, r++) for (let x = (r % 2 ? -5 : 0) + 5; x < 36; x += 11) g.fillRect(Math.max(5, x), y, Math.min(9, 35 - Math.max(5, x)), 6);
+    g.fillStyle(0x5e2219, 1); g.fillRect(0, 10, 40, 8);
+    g.fillStyle(0xffffff, 1); g.fillRoundedRect(0, 4, 40, 9, 4); g.fillCircle(9, 6, 5); g.fillCircle(29, 5, 6);
+  });
+  tex(scene, 'wall', 64, 64, g => {
+    g.fillStyle(0x1d2331, 1); g.fillRect(0, 0, 64, 64);
+    const cols = [0x3b4456, 0x434d61, 0x353e50, 0x404a5e];
+    for (let r = 0; r < 4; r++) {
+      const off = r % 2 ? -16 : 0;
+      for (let k = 0; k < 3; k++) {
+        const x = off + k * 32; const ci = ((k + (r % 2 && k === 0 ? 2 : 0)) + r) % 4;
+        g.fillStyle(cols[(x < 0 ? 2 + r : ci) % 4], 1); g.fillRoundedRect(x + 1, r * 16 + 1, 30, 14, 3);
+        g.fillStyle(0x56617a, 1); g.fillRect(x + 4, r * 16 + 2, 22, 2);
+      }
+    }
+  });
+  tex(scene, 'valley', 128, 90, g => {
+    g.fillStyle(0x141a28, 1); g.fillRect(0, 40, 128, 50);
+    const hs = [30, 46, 24, 38, 52, 28, 42, 34];
+    hs.forEach((h, i) => { const x = i * 16 + 8; g.fillStyle(0x58bfe6, 1); g.fillTriangle(x - 9, 70, x + 9, 70, x, 70 - h); g.fillStyle(0xcff6ff, 1); g.fillTriangle(x - 6, 70, x, 70, x, 70 - h + 4); });
+    g.fillStyle(0xe8f2ff, 1); g.fillRect(0, 72, 128, 18); for (let x = 0; x <= 128; x += 32) g.fillCircle(x, 74, 10);
+  });
+  // parallax layers
+  tex(scene, 'mountains', 1024, 320, g => {
+    const Ht = 320;
+    const range = (pts, col, cap) => {
+      g.fillStyle(col, 1); g.beginPath(); g.moveTo(0, Ht); pts.forEach(p => g.lineTo(p[0], p[1])); g.lineTo(1024, Ht); g.closePath(); g.fillPath();
+      g.fillStyle(cap, 1);
+      for (let i = 1; i < pts.length - 1; i++) {
+        const [px, py] = pts[i], L = pts[i - 1], R = pts[i + 1];
+        if (py < L[1] && py < R[1]) {
+          const tl = Math.min(1, 38 / (L[1] - py)), tr = Math.min(1, 38 / (R[1] - py));
+          const lx = px + (L[0] - px) * tl, ly = py + (L[1] - py) * tl, rx = px + (R[0] - px) * tr, ry = py + (R[1] - py) * tr;
+          g.beginPath(); g.moveTo(px, py); g.lineTo(rx, ry); g.lineTo((px + rx) / 2 + 3, ry - 8); g.lineTo(px, ry); g.lineTo((px + lx) / 2 - 3, ly - 8); g.lineTo(lx, ly); g.closePath(); g.fillPath();
+        }
+      }
+    };
+    range([[0, 150], [110, 60], [230, 170], [330, 85], [450, 190], [560, 50], [690, 180], [800, 95], [920, 170], [1024, 150]], 0x4d4a95, 0xc4c1f0);
+    range([[0, 230], [90, 150], [200, 245], [320, 135], [430, 235], [540, 160], [660, 255], [780, 130], [900, 235], [1024, 230]], 0x38377a, 0x9e9bd8);
+  });
+  tex(scene, 'trees', 1024, 260, g => {
+    const R = rng(7);
+    const pine = (x, h, col) => {
+      g.fillStyle(0x3b2618, 1); g.fillRect(x - 3, 250 - h * 0.14, 6, h * 0.14);
+      for (let i = 0; i < 3; i++) {
+        const ty = 250 - h * 0.12 - i * h * 0.26, tw = h * 0.55 * (1 - i * 0.24), th = h * 0.42;
+        g.fillStyle(col, 1); g.fillTriangle(x - tw / 2, ty, x + tw / 2, ty, x, ty - th);
+        g.fillStyle(0xeaf4ff, 0.9); g.fillEllipse(x, ty - 2, tw * 0.85, 6);
+      }
+      g.fillStyle(0xeaf4ff, 1); g.fillTriangle(x - 6, 250 - h * 0.12 - 2 * h * 0.26 - h * 0.3, x + 6, 250 - h * 0.12 - 2 * h * 0.26 - h * 0.3, x, 250 - h * 0.12 - 2 * h * 0.26 - h * 0.42);
+    };
+    for (let i = 0; i < 22; i++) { const x = 40 + R() * 944; pine(x, 90 + R() * 110, R() < 0.5 ? 0x1e5a4a : 0x174a3d); }
+    g.fillStyle(0xdfe9ff, 1); g.fillRect(0, 244, 1024, 16);
+  });
+  tex(scene, 'village', 1200, 240, g => {
+    const R = rng(21), lights = [PINK, BLUE, CYAN, GOLD];
+    for (let i = 0; i < 6; i++) {
+      const x = 20 + i * 200 + R() * 20, w = 130 + R() * 40, h = 60 + R() * 40, base = 236, top = base - h;
+      const wall = [0x6b4a3a, 0x4d4a7a, 0x7a4f5f, 0x5a4a3a][i % 4];
+      g.fillStyle(0x7a3024, 1); g.fillRect(x + w * 0.7, top - 55, 16, 40);
+      g.fillStyle(wall, 1); g.fillRect(x, top, w, h);
+      g.fillStyle(0xbcd6f2, 1); g.fillTriangle(x - 14, top + 4, x + w + 14, top + 4, x + w / 2, top - 52);
+      g.fillStyle(0xffffff, 1); g.fillTriangle(x - 8, top, x + w + 8, top, x + w / 2, top - 50);
+      g.fillStyle(0xffffff, 1); g.fillRoundedRect(x + w * 0.7 - 3, top - 60, 22, 8, 4);
+      for (let k = 0; k < 2; k++) { const wx = x + 18 + k * (w - 62); g.fillStyle(0xffd36b, 0.25); g.fillCircle(wx + 13, top + 26, 22); g.fillStyle(0xffd36b, 1); g.fillRect(wx, top + 14, 26, 24); g.fillStyle(wall, 1); g.fillRect(wx + 12, top + 14, 2, 24); g.fillRect(wx, top + 25, 26, 2); }
+      g.fillStyle(0x3a2418, 1); g.fillRect(x + w / 2 - 10, base - 32, 20, 32);
+      for (let k = 0; k <= 14; k++) { const t = k / 14, lx = x - 6 + (w + 12) * t, ly = top + 3 + Math.sin(t * Math.PI * 3) * 3; g.fillStyle(lights[k % 4], 0.35); g.fillCircle(lx, ly, 5); g.fillStyle(lights[k % 4], 1); g.fillCircle(lx, ly, 2.4); }
+    }
+    g.fillStyle(0xe8f2ff, 1); g.fillRect(0, 232, 1200, 8);
+  });
+  tex(scene, 'goal', 300, 240, g => {
+    g.fillStyle(0x7a3024, 1); g.fillRect(205, 20, 34, 70); g.fillStyle(0xffffff, 1); g.fillRoundedRect(200, 14, 44, 11, 5);
+    g.fillStyle(0x7b4a32, 1); g.fillRect(30, 110, 240, 130);
+    g.fillStyle(0x6a3f2a, 1); for (let y = 122; y < 240; y += 14) g.fillRect(30, y, 240, 2);
+    g.fillStyle(0xbcd6f2, 1); g.fillTriangle(6, 120, 294, 120, 150, 28); g.fillStyle(0xffffff, 1); g.fillTriangle(18, 112, 282, 112, 150, 32);
+    for (let x = 14; x <= 286; x += 18) g.fillCircle(x, 114, 8);
+    for (const wx of [55, 205]) { g.fillStyle(0xffd36b, 0.25); g.fillCircle(wx + 20, 160, 34); g.fillStyle(0xffd36b, 1); g.fillRect(wx, 140, 40, 38); g.fillStyle(0x4a2a1a, 1); g.fillRect(wx + 19, 140, 3, 38); g.fillRect(wx, 157, 40, 3); }
+    g.fillStyle(0xffe9a8, 0.3); g.fillCircle(150, 205, 46);
+    g.fillStyle(0x3a1f14, 1); g.fillRoundedRect(122, 160, 56, 80, { tl: 28, tr: 28, bl: 0, br: 0 });
+    g.fillStyle(0xffc94d, 1); g.fillRoundedRect(129, 167, 42, 73, { tl: 21, tr: 21, bl: 0, br: 0 });
+    g.lineStyle(7, 0x1f7a3c, 1); g.strokeCircle(150, 136, 13); g.fillStyle(PINK, 1); g.fillTriangle(150, 148, 140, 142, 140, 154); g.fillTriangle(150, 148, 160, 142, 160, 154);
+    const lights = [PINK, BLUE, CYAN, GOLD];
+    for (let k = 0; k <= 22; k++) { const lx = 20 + k * 12, ly = 124 + Math.sin(k / 22 * Math.PI * 4) * 3; g.fillStyle(lights[k % 4], 0.35); g.fillCircle(lx, ly, 6); g.fillStyle(lights[k % 4], 1); g.fillCircle(lx, ly, 3); }
+  });
+  // night sky gradient (canvas texture works on every renderer)
+  const sky = scene.textures.createCanvas('sky', 4, 256), ctx = sky.getContext();
+  const grd = ctx.createLinearGradient(0, 0, 0, 256); grd.addColorStop(0, '#060f33'); grd.addColorStop(0.6, '#1d2468'); grd.addColorStop(1, '#3d3a8c');
+  ctx.fillStyle = grd; ctx.fillRect(0, 0, 4, 256); sky.refresh();
+}
+
+// The sky, stars, moon, mountains, trees and village that scroll at different speeds
+function buildBackdrop(scene) {
+  scene.add.image(0, 0, 'sky').setOrigin(0).setDisplaySize(W, H).setScrollFactor(0).setDepth(-100);
+  const R = rng(99);
+  for (let i = 0; i < 110; i++) {
+    const s = scene.add.image(R() * W, R() * H * 0.62, 'flake').setScrollFactor(0).setDepth(-99).setScale(0.12 + R() * 0.3).setAlpha(0.4 + R() * 0.6);
+    if (i % 4 === 0) scene.tweens.add({ targets: s, alpha: 0.1, duration: 600 + R() * 1400, yoyo: true, repeat: -1, delay: R() * 1500 });
+  }
+  for (let i = 0; i < 10; i++) { const s = scene.add.image(R() * W, R() * H * 0.45, 'spark').setScrollFactor(0).setDepth(-99).setScale(0.35 + R() * 0.3); scene.tweens.add({ targets: s, alpha: 0.3, scale: s.scale * 0.6, duration: 900 + R() * 900, yoyo: true, repeat: -1 }); }
+  scene.add.image(790, 110, 'glow').setScale(2.4).setTint(0xfff3c4).setAlpha(0.45).setScrollFactor(0).setDepth(-98);
+  scene.add.image(790, 110, 'moon').setScale(0.85).setScrollFactor(0).setDepth(-97);
+  const m = scene.add.tileSprite(0, 150, W, 320, 'mountains').setOrigin(0).setScrollFactor(0).setDepth(-90);
+  const t = scene.add.tileSprite(0, 235, W, 260, 'trees').setOrigin(0).setScrollFactor(0).setDepth(-80);
+  const v = scene.add.tileSprite(0, 290, W, 240, 'village').setOrigin(0).setScrollFactor(0).setDepth(-70).setTint(0xb8bce6);
+  return { update(sx) { m.tilePositionX = sx * 0.08; t.tilePositionX = sx * 0.2; v.tilePositionX = sx * 0.35; } };
+}
+function addSnowfall(scene) {
+  return scene.add.particles(0, 0, 'flake', {
+    x: { min: -50, max: W + 50 }, y: -10, lifespan: 9000, speedY: { min: 35, max: 85 }, speedX: { min: -25, max: 15 },
+    scale: { min: 0.25, max: 0.9 }, alpha: { min: 0.5, max: 1 }, frequency: 70, quantity: 1
+  }).setScrollFactor(0).setDepth(50);
+}
+function drawCap(scene, r, R) {          // snow on top of a rooftop + icicles
+  const c = scene.add.graphics().setDepth(14), x = r.x, y = r.y, w = r.w;
+  c.fillStyle(0xbcd6f2, 1); c.fillRoundedRect(x - 6, y - 4, w + 12, 12, 6);
+  c.fillStyle(0xffffff, 1); c.fillRoundedRect(x - 8, y - 12, w + 16, 14, 7);
+  for (let i = x; i < x + w; i += 24) c.fillCircle(i + R() * 8, y - 10, 6 + R() * 3);
+  c.fillStyle(0xbff4ff, 0.9);
+  for (let i = x + 8; i < x + w - 6; i += 12 + R() * 18) { const L = 8 + R() * 16; c.fillTriangle(i - 4, y + 6, i + 4, y + 6, i, y + 6 + L); }
+  for (const ex of [x - 4, x + w + 4]) for (let k = -1; k <= 1; k++) c.fillTriangle(ex + k * 7 - 4, y + 4, ex + k * 7 + 4, y + 4, ex + k * 7, y + 26 + R() * 20);
+}
+
+// Build a level: rooftops with fair gaps, then gifts, ice spikes, snowmen and chimneys
+function genLayout(cfg, R) {
+  const r = (a, b) => a + R() * (b - a);
+  const roofs = [{ x: -40, w: 640, y: 420 }];
+  let x = 600, y = 420;
+  while (x < cfg.length - 900) {
+    const ny = Math.round(Math.max(330, Math.min(470, y + r(-cfg.dy, cfg.dy))));
+    let gap = r(cfg.gapMin, cfg.gapMax);
+    if (ny < y - 20) gap = Math.min(gap, 150 - (y - ny) * 0.3);          // jumping UP: keep the gap shorter
+    const w = Math.round(r(260, 560));
+    roofs.push({ x: Math.round(x + gap), w, y: ny }); x += gap + w; y = ny;
+  }
+  const gy = Math.max(380, Math.min(450, y)), gap = Math.min(r(cfg.gapMin, cfg.gapMax), y - gy > 0 ? 150 : 999);
+  roofs.push({ x: Math.round(x + gap), w: 900, y: gy, goal: true });
+  const length = Math.round(x + gap + 900);
+  const gifts = [], spikes = [], chimneys = [], snowmen = [];
+  for (let i = 1; i < roofs.length; i++) {
+    const pr = roofs[i - 1], rf = roofs[i], gs = pr.x + pr.w, ge = rf.x;
+    if (R() < 0.75) [[0.2, 85], [0.5, 112], [0.8, 85]].forEach(([f, up]) => gifts.push({ x: gs + (ge - gs) * f, y: Math.min(pr.y, rf.y + 40) - up }));
+    if (rf.goal) continue;
+    if (R() < 0.5) for (let k = 0; k < 3; k++) gifts.push({ x: rf.x + 50 + k * 36, y: rf.y - 42 });
+    rf.hasSpike = false;
+    if (rf.w >= 260 && R() < cfg.spike) { spikes.push({ x: rf.x + r(130, rf.w - 110), y: rf.y }); rf.hasSpike = true; }
+    if (rf.w >= 240 && R() < 0.55) { const cx = rf.x + rf.w - 50; if (!spikes.some(s => Math.abs(s.x - cx) < 70)) chimneys.push({ x: cx, y: rf.y }); }
+  }
+  const cands = roofs.filter((rf, i) => i > 1 && !rf.goal && !rf.hasSpike && rf.w >= 330);
+  const n = Math.min(cfg.snowmen, cands.length);
+  for (let k = 0; k < n; k++) { const rf = cands[Math.floor((k + 0.5) * cands.length / n)]; snowmen.push({ x: rf.x + rf.w / 2, y: rf.y, min: rf.x + 40, max: rf.x + rf.w - 40 }); }
+  return { roofs, gifts, spikes, chimneys, snowmen, length, goal: roofs[roofs.length - 1] };
+}
+function floatText(scene, x, y, str, color) {
+  const t = scene.add.text(x, y, str, { fontFamily: FONT, fontSize: '22px', fontStyle: '800', color: color || '#ffffff', stroke: '#072540', strokeThickness: 5 }).setOrigin(0.5).setDepth(60);
+  scene.tweens.add({ targets: t, y: y - 55, alpha: 0, duration: 1100, ease: 'Cubic.easeOut', onComplete: () => t.destroy() });
+}
+function button(scene, x, y, w, h, label, color, onClick) {
+  const c = scene.add.container(x, y);
+  const bg = scene.add.graphics(); bg.fillStyle(0x000000, 0.25); bg.fillRoundedRect(-w / 2 + 3, -h / 2 + 5, w, h, h / 2);
+  bg.fillStyle(color, 1); bg.fillRoundedRect(-w / 2, -h / 2, w, h, h / 2); bg.lineStyle(3, 0xffffff, 0.9); bg.strokeRoundedRect(-w / 2, -h / 2, w, h, h / 2);
+  const t = scene.add.text(0, 0, label, { fontFamily: FONT, fontSize: Math.round(h * 0.42) + 'px', fontStyle: '900', color: '#ffffff' }).setOrigin(0.5);
+  c.add([bg, t]); c.setSize(w, h).setInteractive({ useHandCursor: true }).on('pointerdown', onClick);
+  return c;
+}
+function wordmark(scene, x, y, size, depth) {
+  const a = scene.add.text(0, 0, 'MOUSE ', { fontFamily: FONT, fontSize: size + 'px', fontStyle: '900', color: '#FF00AB', stroke: '#ffffff', strokeThickness: Math.max(2, size / 6) });
+  const b = scene.add.text(a.width, 0, 'SECRETS', { fontFamily: FONT, fontSize: size + 'px', fontStyle: '900', color: '#00ABFF', stroke: '#ffffff', strokeThickness: Math.max(2, size / 6) });
+  const c = scene.add.container(x - (a.width + b.width) / 2, y - a.height / 2, [a, b]).setDepth(depth || 0);
+  return c;
+}
+function muteKey(scene) { scene.input.keyboard.on('keydown-M', () => { Sound.init(); Sound.toggleMute(); scene.events.emit('mutechange'); }); }
+
+// ---------- 4. SCENES ----------
+class Boot extends Phaser.Scene {
+  constructor() { super('Boot'); }
+  create() {
+    makeTextures(this);
+    this.anims.create({ key: 'run', frames: ['elf_r0', 'elf_r1', 'elf_r2', 'elf_r3'].map(k => ({ key: k })), frameRate: 12, repeat: -1 });
+    this.anims.create({ key: 'waddle', frames: [{ key: 'snowman0' }, { key: 'snowman1' }], frameRate: 3, repeat: -1 });
+    this.scene.start('Title');
+  }
+}
+
+class Title extends Phaser.Scene {
+  constructor() { super('Title'); }
+  create() {
+    this.bd = buildBackdrop(this); this.sx = 0;
+    const roofY = 468;
+    this.add.tileSprite(0, roofY, W, H - roofY, 'wall').setOrigin(0).setDepth(10);
+    drawCap(this, { x: 10, y: roofY, w: W - 20 }, rng(3));
+    this.add.image(120, roofY, 'chimney').setOrigin(0.5, 1).setDepth(12);
+    this.add.image(840, roofY, 'chimney').setOrigin(0.5, 1).setDepth(12);
+    this.smoke = this.add.particles(0, 0, 'smoke', { lifespan: 2600, speedY: { min: -45, max: -25 }, speedX: { min: 5, max: 20 }, scale: { start: 0.5, end: 1.6 }, alpha: { start: 0.55, end: 0 }, frequency: 260, emitZone: { type: 'random', source: new Phaser.Geom.Rectangle(-6, 0, 12, 2) } });
+    this.smoke.setPosition(120, roofY - 54);
+    this.add.particles(840, roofY - 54, 'smoke', { lifespan: 2600, speedY: { min: -45, max: -25 }, speedX: { min: 5, max: 20 }, scale: { start: 0.5, end: 1.6 }, alpha: { start: 0.55, end: 0 }, frequency: 300 });
+    this.elf = this.add.sprite(300, roofY - 32, 'elf_r0').setScale(1.6).setDepth(30).play('run');
+    this.tweens.add({ targets: this.elf, y: roofY - 120, duration: 420, yoyo: true, repeat: -1, repeatDelay: 900, ease: 'Quad.easeOut', onYoyo: () => this.elf.stop().setTexture('elf_fall'), onRepeat: () => this.elf.play('run') });
+    this.add.sprite(680, roofY - 2, 'snowman0').setOrigin(0.5, 1).setScale(1.3).setDepth(20).play('waddle');
+    [[470, 390, 'gift0'], [560, 360, 'gift1'], [380, 330, 'gift2']].forEach(([x, y, k], i) => {
+      const gl = this.add.image(x, y, 'glow').setScale(0.7).setBlendMode('ADD').setTint(k === 'gift1' ? BLUE : k === 'gift0' ? PINK : CYAN).setDepth(19);
+      const gi = this.add.image(x, y, k).setScale(1.3).setDepth(20);
+      this.tweens.add({ targets: [gl, gi], y: y - 10, duration: 900 + i * 150, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
+    });
+    addSnowfall(this);
+    // Title panel
+    wordmark(this, W / 2, 46, 30, 40);
+    this.add.text(W / 2, 76, 'presents', { fontFamily: FONT, fontSize: '16px', fontStyle: '600', color: '#cfe9ff' }).setOrigin(0.5).setDepth(40);
+    const mk = (txt, y, size) => {
+      const t = this.add.text(W / 2, y, txt, { fontFamily: FONT, fontSize: size + 'px', fontStyle: '900', color: '#ffffff', stroke: '#FF00AB', strokeThickness: 10, padding: { x: 8, y: 8 } }).setOrigin(0.5).setDepth(40);
+      t.setShadow(5, 6, '#00ABFF', 0, true, false);
+      const grd = t.context.createLinearGradient(0, 0, 0, t.height); grd.addColorStop(0.2, '#ffffff'); grd.addColorStop(1, '#9ff6ff'); t.setFill(grd);
+      return t;
+    };
+    const t1 = mk('ELF DELIVERY', 132, 66), t2 = mk('RACER', 198, 72);
+    this.tweens.add({ targets: [t1, t2], scale: 1.04, duration: 900, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
+    this.add.text(W / 2, 252, 'Race across the rooftops and deliver the gifts before Christmas morning!', { fontFamily: FONT, fontSize: '19px', fontStyle: '600', color: '#ffffff', stroke: '#072540', strokeThickness: 4 }).setOrigin(0.5).setDepth(40);
+    const start = () => { if (this.started) return; this.started = true; Sound.init(); Sound.sfx('click'); Sound.startMusic(); resetRun(); this.scene.start('Play'); };
+    const b = button(this, W / 2, 304, 330, 58, 'CLICK or TAP to START', PINK, start).setDepth(41);
+    this.tweens.add({ targets: b, scale: 1.06, duration: 650, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
+    this.input.on('pointerdown', start);
+    this.input.keyboard.on('keydown-SPACE', start); this.input.keyboard.on('keydown-ENTER', start);
+    const touch = this.sys.game.device.input.touch;
+    this.add.text(W / 2, 352, touch ? 'Use the on-screen  <  >  and JUMP buttons' : 'Move: Arrow keys or A / D     Jump: Space, Up or W     Sound: M', { fontFamily: FONT, fontSize: '16px', fontStyle: '600', color: '#cfe9ff', stroke: '#072540', strokeThickness: 4 }).setOrigin(0.5).setDepth(40);
+    this.add.text(W / 2, 378, 'High Score: ' + highScore(), { fontFamily: FONT, fontSize: '20px', fontStyle: '800', color: '#FFD34D', stroke: '#072540', strokeThickness: 5 }).setOrigin(0.5).setDepth(40);
+    this.add.text(W / 2, H - 12, 'An independent fan channel game by Mouse Secrets', { fontFamily: FONT, fontSize: '13px', fontStyle: '600', color: '#ffffff' }).setOrigin(0.5, 1).setAlpha(0.85).setDepth(60);
+    muteKey(this);
+  }
+  update(t, d) { this.sx += d * 0.06; this.bd.update(this.sx); }
+}
+
+class Play extends Phaser.Scene {
+  constructor() { super('Play'); }
+  create() {
+    const cfg = this.cfg = LEVELS[G.level];
+    const L = this.L = genLayout(cfg, rng(1000 + G.level * 7919));
+    this.levelStartScore = G.score; this.levelStartSack = G.sack;
+    this.timeLeft = cfg.time; this.ended = false; this.invuln = 0; this.coyote = 0; this.jumpBuf = 0; this.landT = 0; this.airT = 0; this.wasGround = false;
+    this.bd = buildBackdrop(this);
+    this.valley = this.add.tileSprite(0, H - 90, W, 90, 'valley').setOrigin(0).setScrollFactor(0).setDepth(5);
+    this.physics.world.setBounds(0, -300, L.length, H + 600);
+    this.physics.world.setBoundsCollision(true, true, false, false);
+    const R = rng(555 + G.level);
+    this.roofZones = [];
+    L.roofs.forEach(r => {
+      this.add.tileSprite(r.x, r.y, r.w, H - r.y + 4, 'wall').setOrigin(0).setDepth(10);
+      const z = this.add.zone(r.x + r.w / 2, r.y - 2 + (H - r.y + 2) / 2, r.w, H - r.y + 2);
+      this.physics.add.existing(z, true); z.roof = r; this.roofZones.push(z);
+      drawCap(this, r, R);
+    });
+    this.curRoof = L.roofs[0];
+    // goal house
+    const goal = L.goal, gx = goal.x + 430;
+    this.add.image(gx, goal.y - 4, 'goal').setOrigin(0.5, 1).setDepth(11);
+    const sign = this.add.text(gx, goal.y - 270, 'DELIVER HERE!', { fontFamily: FONT, fontSize: '26px', fontStyle: '900', color: '#ffffff', stroke: '#FF00AB', strokeThickness: 7 }).setOrigin(0.5).setDepth(15);
+    this.tweens.add({ targets: sign, y: sign.y - 12, duration: 600, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
+    this.goalZone = this.add.zone(gx, goal.y - 40, 70, 80); this.physics.add.existing(this.goalZone, true);
+    this.goalChimney = { x: gx + 72, y: goal.y - 224 };
+    // chimneys (drop a gift down each one!)
+    this.chimneys = this.physics.add.staticGroup();
+    L.chimneys.forEach(c => { const ch = this.chimneys.create(c.x, c.y - 29 - 4, 'chimney').setDepth(12); ch.body.setSize(60, 120); ch.done = false; });
+    // gifts
+    this.gifts = this.physics.add.group({ allowGravity: false, immovable: true });
+    L.gifts.forEach((p, i) => {
+      const k = 'gift' + (i % 3), tint = [PINK, BLUE, CYAN][i % 3];
+      const glow = this.add.image(p.x, p.y, 'glow').setScale(0.6).setBlendMode('ADD').setTint(tint).setDepth(19);
+      const gi = this.gifts.create(p.x, p.y, k).setDepth(20); gi.glow = glow; gi.body.setSize(26, 26);
+      this.tweens.add({ targets: [gi, glow], y: p.y - 8, duration: 800 + (i % 5) * 90, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
+      this.tweens.add({ targets: glow, alpha: 0.45, duration: 700, yoyo: true, repeat: -1 });
+    });
+    // ice spikes
+    this.spikes = this.physics.add.staticGroup();
+    L.spikes.forEach(s => { const sp = this.spikes.create(s.x, s.y - 17 - 2, 'spike').setDepth(18); sp.body.setSize(30, 18).setOffset(7, 16); });
+    // roaming snowmen
+    this.snowmen = this.physics.add.group({ allowGravity: false, immovable: true });
+    L.snowmen.forEach((s, i) => {
+      const sm = this.snowmen.create(s.x, s.y - 2, 'snowman0').setOrigin(0.5, 1).setDepth(19).play('waddle');
+      sm.body.setSize(30, 54).setOffset(8, 14); sm.minX = s.min; sm.maxX = s.max; sm.spd = cfg.snowSpeed; sm.setVelocityX(i % 2 ? sm.spd : -sm.spd);
+    });
+    // the elf
+    const p = this.player = this.physics.add.sprite(90, L.roofs[0].y - 60, 'elf_idle').setDepth(30).setScale(1.15);
+    p.body.setSize(18, 44).setOffset(15, 19); p.setCollideWorldBounds(true); p.body.setGravityY(GRAVITY - 0); p.body.setMaxVelocityY(1100);
+    this.physics.add.collider(p, this.roofZones, (pl, z) => { if (pl.body.blocked.down || pl.body.touching.down) this.curRoof = z.roof; });
+    this.physics.add.overlap(p, this.gifts, (pl, gi) => this.collect(gi));
+    this.physics.add.overlap(p, this.spikes, (pl, sp) => this.hurt(sp.x));
+    this.physics.add.overlap(p, this.snowmen, (pl, sm) => this.touchSnowman(sm));
+    this.physics.add.overlap(p, this.chimneys, (pl, ch) => this.deliver(ch));
+    this.physics.add.overlap(p, this.goalZone, () => this.complete());
+    // camera
+    const cam = this.cameras.main; cam.setBounds(0, 0, L.length, H); cam.startFollow(p, true, 0.12, 0.12); cam.setFollowOffset(-160, 0);
+    // effects
+    this.sparkle = this.add.particles(0, 0, 'spark', { lifespan: 650, speed: { min: 15, max: 55 }, scale: { start: 0.55, end: 0 }, alpha: { start: 1, end: 0 }, blendMode: 'ADD', tint: [0xffffff, CYAN, PINK, GOLD], emitting: false }).setDepth(25);
+    this.burst = this.add.particles(0, 0, 'spark', { lifespan: 700, speed: { min: 80, max: 220 }, scale: { start: 0.8, end: 0 }, alpha: { start: 1, end: 0 }, blendMode: 'ADD', tint: [PINK, BLUE, CYAN, GOLD, 0xffffff], emitting: false }).setDepth(40);
+    this.puff = this.add.particles(0, 0, 'flake', { lifespan: 450, speed: { min: 30, max: 110 }, angle: { min: 200, max: 340 }, scale: { start: 0.9, end: 0 }, gravityY: 300, emitting: false }).setDepth(31);
+    this.smoke = this.add.particles(0, 0, 'smoke', { lifespan: 2400, speedY: { min: -50, max: -25 }, speedX: { min: 5, max: 22 }, scale: { start: 0.45, end: 1.5 }, alpha: { start: 0.5, end: 0 }, emitting: false }).setDepth(9);
+    this.snowfall = addSnowfall(this);
+    this.fxT = 0; this.smokeT = 0;
+    // controls
+    this.keys = this.input.keyboard.addKeys({ left: 'LEFT', right: 'RIGHT', up: 'UP', a: 'A', d: 'D', w: 'W', space: 'SPACE' });
+    TOUCH.jumpQueued = false;
+    this.scene.launch('UI');
+  }
+  collect(gi) {
+    if (!gi.active) return;
+    G.sack++; G.score += 100; Sound.sfx('collect');
+    this.burst.explode(12, gi.x, gi.y); floatText(this, gi.x, gi.y - 20, '+100', '#04EDFB');
+    gi.glow.destroy(); gi.destroy();
+  }
+  deliver(ch) {
+    if (ch.done || G.sack <= 0 || this.ended) return;
+    ch.done = true; G.sack--; G.delivered++; G.score += 250; Sound.sfx('deliver');
+    this.burst.explode(18, ch.x, ch.y - 30);
+    for (let i = 0; i < 6; i++) this.smoke.emitParticleAt(ch.x, ch.y - 30, 1);
+    floatText(this, ch.x, ch.y - 60, 'Delivered! +250', '#FFD34D');
+    ch.setTint(0xffe0f2);
+  }
+  touchSnowman(sm) {
+    if (!sm.active || this.ended) return;
+    const p = this.player;
+    if (p.body.velocity.y > 40 && p.body.bottom < sm.body.top + 20) {      // bounce on its head!
+      p.setVelocityY(-520); G.score += 200; Sound.sfx('stomp');
+      this.puff.explode(20, sm.x, sm.y - 40); this.puff.explode(20, sm.x, sm.y - 15);
+      floatText(this, sm.x, sm.y - 70, 'Poof! +200', '#ffffff');
+      sm.destroy();
+    } else this.hurt(sm.x);
+  }
+  hurt(fromX) {
+    if (this.invuln > 0 || this.ended) return;
+    this.loseLife();
+    if (this.ended) return;
+    const p = this.player, dir = p.x < fromX ? -1 : 1;
+    p.setVelocity(dir * 280, -380);
+    this.knockT = 0.3;
+  }
+  loseLife(msg) {
+    G.lives--; Sound.sfx('hit');
+    this.cameras.main.shake(280, 0.012); this.cameras.main.flash(160, 255, 60, 90);
+    this.invuln = 1.8;
+    this.tweens.add({ targets: this.player, alpha: 0.25, duration: 110, yoyo: true, repeat: 7, onComplete: () => this.player.setAlpha(1) });
+    if (msg) floatText(this, this.player.x, this.player.y - 50, msg, '#FF7AC8');
+    if (G.lives <= 0) this.gameOver(msg === 'Out of time!' ? 'time' : 'lives');
+  }
+  fell() {
+    this.invuln = 0; this.loseLife('Whoops!');
+    if (this.ended) return;
+    const r = this.curRoof; this.player.setPosition(Math.max(70, r.x + 50), r.y - 60).setVelocity(0, 0);
+  }
+  outOfTime() {
+    this.invuln = 0; this.loseLife('Out of time!');
+    if (this.ended) return;
+    this.ended = true; this.physics.pause();
+    this.events.emit('banner', 'Out of time! Try again');
+    this.time.delayedCall(1600, () => { G.score = this.levelStartScore; G.sack = this.levelStartSack; this.scene.stop('UI'); this.scene.restart(); });
+  }
+  gameOver(reason) {
+    this.ended = true; this.physics.pause(); this.player.setTint(0x8899ff);
+    this.time.delayedCall(900, () => { Sound.sfx('over'); const isNew = saveHigh(); this.scene.launch('End', { type: 'over', reason, isNew }); this.scene.pause(); });
+  }
+  complete() {
+    if (this.ended) return;
+    this.ended = true; this.physics.pause(); this.player.anims.stop(); this.player.setTexture('elf_idle');
+    const giftBonus = G.sack * 150, timeBonus = Math.floor(this.timeLeft) * 10;
+    G.delivered += G.sack; G.score += giftBonus + timeBonus; G.sack = 0;
+    Sound.sfx('level');
+    this.burst.explode(40, this.goalZone.x, this.goalZone.y - 60);
+    for (let i = 0; i < 10; i++) this.smoke.emitParticleAt(this.goalChimney.x, this.goalChimney.y, 1);
+    const last = G.level === LEVELS.length - 1;
+    this.time.delayedCall(1100, () => { const isNew = last ? saveHigh() : false; this.scene.launch('End', { type: last ? 'win' : 'level', giftBonus, timeBonus, isNew }); this.scene.pause(); });
+  }
+  update(time, delta) {
+    const dt = Math.min(delta, 50) / 1000, cam = this.cameras.main, p = this.player;
+    this.bd.update(cam.scrollX); this.valley.tilePositionX = cam.scrollX;
+    if (this.ended) return;
+    this.timeLeft -= dt;
+    if (this.timeLeft <= 0) { this.timeLeft = 0; this.outOfTime(); return; }
+    const k = this.keys;
+    const left = k.left.isDown || k.a.isDown || TOUCH.left, right = k.right.isDown || k.d.isDown || TOUCH.right;
+    const held = k.space.isDown || k.up.isDown || k.w.isDown || TOUCH.jump;
+    const pressed = Phaser.Input.Keyboard.JustDown(k.space) || Phaser.Input.Keyboard.JustDown(k.up) || Phaser.Input.Keyboard.JustDown(k.w) || TOUCH.jumpQueued;
+    TOUCH.jumpQueued = false;
+    const onGround = p.body.blocked.down || p.body.touching.down;
+    if (onGround) { this.coyote = 0.1; if (!this.wasGround && this.airT > 0.2) { this.landT = 0.12; this.puff.explode(8, p.x, p.body.bottom); } this.airT = 0; }
+    else { this.coyote -= dt; this.airT += dt; }
+    this.wasGround = onGround;
+    if (pressed) this.jumpBuf = 0.14; else this.jumpBuf -= dt;
+    this.knockT = (this.knockT || 0) - dt;
+    if (this.knockT <= 0) {
+      const target = (right ? 1 : 0) - (left ? 1 : 0);
+      const vx = p.body.velocity.x + (target * SPEED - p.body.velocity.x) * Math.min(1, dt * (onGround ? 14 : 8));
+      p.setVelocityX(vx);
+      if (target) p.setFlipX(target < 0);
+    }
+    if (this.jumpBuf > 0 && this.coyote > 0) { p.setVelocityY(-JUMP); this.coyote = 0; this.jumpBuf = 0; Sound.sfx('jump'); this.puff.explode(6, p.x, p.body.bottom); }
+    if (!held && p.body.velocity.y < -380) p.setVelocityY(-380);           // let go early = smaller hop
+    // animation
+    this.landT -= dt;
+    if (!onGround) { p.anims.stop(); p.setTexture(p.body.velocity.y < 0 ? 'elf_jump' : 'elf_fall'); }
+    else if (this.landT > 0) { p.anims.stop(); p.setTexture('elf_land'); }
+    else if (Math.abs(p.body.velocity.x) > 40) { if (!p.anims.isPlaying) p.play('run'); p.anims.msPerFrame = 1000 / Math.max(8, Math.abs(p.body.velocity.x) / 22); }
+    else { p.anims.stop(); p.setTexture('elf_idle'); }
+    if (this.invuln > 0) this.invuln -= dt;
+    if (p.y > H + 60) this.fell();
+    // snowmen walk back and forth
+    this.snowmen.children.iterate(s => { if (!s) return; if (s.x <= s.minX) { s.setVelocityX(s.spd); s.setFlipX(false); } else if (s.x >= s.maxX) { s.setVelocityX(-s.spd); s.setFlipX(true); } });
+    // sparkles on gifts + chimney smoke
+    this.fxT -= delta; this.smokeT -= delta;
+    if (this.fxT <= 0) { this.fxT = 90; const vis = this.gifts.getChildren().filter(g => g.x > cam.scrollX - 20 && g.x < cam.scrollX + W + 20); if (vis.length) { const g = vis[Math.floor(Math.random() * vis.length)]; this.sparkle.emitParticleAt(g.x + (Math.random() - 0.5) * 24, g.y + (Math.random() - 0.5) * 24, 1); } }
+    if (this.smokeT <= 0) { this.smokeT = 320; this.chimneys.getChildren().forEach(c => { if (c.x > cam.scrollX - 60 && c.x < cam.scrollX + W + 60) this.smoke.emitParticleAt(c.x + 2, c.y - 28, 1); }); this.smoke.emitParticleAt(this.goalChimney.x, this.goalChimney.y, 1); }
+  }
+}
+
+class UI extends Phaser.Scene {
+  constructor() { super('UI'); }
+  create() {
+    const play = this.play = this.scene.get('Play');
+    const panel = (x, y, w, h) => { const g = this.add.graphics(); g.fillStyle(0x0b1a33, 0.78); g.fillRoundedRect(x, y, w, h, 14); g.lineStyle(2, CYAN, 0.45); g.strokeRoundedRect(x, y, w, h, 14); };
+    const st = (size, color) => ({ fontFamily: FONT, fontSize: size + 'px', fontStyle: '800', color: color || '#ffffff' });
+    panel(14, 12, 140, 62); this.add.image(48, 43, 'gift0').setScale(1.45);
+    this.giftTxt = this.add.text(76, 43, '0', st(34)).setOrigin(0, 0.5);
+    panel(W / 2 - 160, 10, 320, 66); this.add.image(W / 2 - 122, 43, 'clock');
+    this.add.text(W / 2 + 22, 28, 'Until Christmas Morning', st(17)).setOrigin(0.5);
+    this.timeTxt = this.add.text(W / 2 + 22, 56, '00:00', st(30)).setOrigin(0.5);
+    this.hearts = [0, 1, 2].map(i => this.add.image(W - 120 + i * 46, 40, 'heart').setScale(1.15));
+    this.scoreTxt = this.add.text(18, 84, '', st(19)).setShadow(2, 2, '#072540', 3, true, true);
+    this.add.text(18, 108, 'Level ' + (G.level + 1) + ': ' + LEVELS[G.level].name, st(15, '#04EDFB')).setShadow(2, 2, '#072540', 3, true, true);
+    wordmark(this, W / 2, H - 16, 15).setAlpha(0.9);
+    // mute button
+    this.muteBtn = this.add.graphics(); this.muteZone = this.add.zone(W - 74, 92, 44, 44).setOrigin(0).setInteractive({ useHandCursor: true });
+    this.muteZone.on('pointerdown', () => { Sound.init(); Sound.toggleMute(); this.drawMute(); });
+    this.drawMute(); muteKey(this); this.events.on('mutechange', () => this.drawMute());
+    // touch buttons (phones/tablets)
+    this.input.addPointer(2);
+    if (this.sys.game.device.input.touch) this.makeTouch();
+    // level banner
+    this.banner(G.level === 0 ? 'Level 1: ' + LEVELS[0].name + '\nGrab gifts, drop them down chimneys!' : 'Level ' + (G.level + 1) + ': ' + LEVELS[G.level].name);
+    play.events.on('banner', s => this.banner(s));
+    this.events.once('shutdown', () => play.events.off('banner'));
+  }
+  banner(text) {
+    const t = this.add.text(W / 2, H / 2 - 60, text, { fontFamily: FONT, fontSize: '32px', fontStyle: '900', color: '#ffffff', stroke: '#FF00AB', strokeThickness: 8, align: 'center' }).setOrigin(0.5).setAlpha(0).setScale(0.7);
+    this.tweens.add({ targets: t, alpha: 1, scale: 1, duration: 300, ease: 'Back.easeOut', hold: 1700, yoyo: true, onComplete: () => t.destroy() });
+  }
+  drawMute() {
+    const g = this.muteBtn, x = W - 52, y = 114; g.clear();
+    g.fillStyle(0x0b1a33, 0.78); g.fillCircle(x, y, 21); g.lineStyle(2, CYAN, 0.45); g.strokeCircle(x, y, 21);
+    g.fillStyle(0xffffff, 1); g.fillRect(x - 11, y - 5, 6, 10); g.fillTriangle(x - 6, y - 5, x - 6, y + 5, x + 3, y - 11); g.fillTriangle(x - 6, y + 5, x + 3, y + 11, x + 3, y - 11);
+    if (Sound.muted) { g.lineStyle(3, PINK, 1); g.lineBetween(x + 6, y - 6, x + 14, y + 6); g.lineBetween(x + 14, y - 6, x + 6, y + 6); }
+    else { g.lineStyle(2.5, 0xffffff, 1); g.beginPath(); g.arc(x + 3, y, 7, -0.8, 0.8); g.strokePath(); g.beginPath(); g.arc(x + 3, y, 12, -0.8, 0.8); g.strokePath(); }
+  }
+  makeTouch() {
+    const mk = (x, y, r, label, key) => {
+      const g = this.add.graphics(); const draw = on => { g.clear(); g.fillStyle(on ? PINK : 0x0b1a33, on ? 0.7 : 0.45); g.fillCircle(x, y, r); g.lineStyle(3, 0xffffff, 0.7); g.strokeCircle(x, y, r); };
+      draw(false);
+      this.add.text(x, y, label, { fontFamily: FONT, fontSize: (key === 'jump' ? 22 : 34) + 'px', fontStyle: '900', color: '#ffffff' }).setOrigin(0.5);
+      const z = this.add.zone(x - r, y - r, r * 2, r * 2).setOrigin(0).setInteractive();
+      z.on('pointerdown', () => { TOUCH[key] = true; if (key === 'jump') TOUCH.jumpQueued = true; draw(true); });
+      const up = () => { TOUCH[key] = false; draw(false); };
+      z.on('pointerup', up); z.on('pointerout', up);
+    };
+    mk(78, H - 82, 50, '<', 'left'); mk(196, H - 82, 50, '>', 'right'); mk(W - 92, H - 92, 62, 'JUMP', 'jump');
+    this.events.once('shutdown', () => { TOUCH.left = TOUCH.right = TOUCH.jump = false; });
+  }
+  update() {
+    const tl = Math.max(0, Math.ceil(this.play.timeLeft || 0));
+    this.timeTxt.setText(String(Math.floor(tl / 60)).padStart(2, '0') + ':' + String(tl % 60).padStart(2, '0'));
+    this.timeTxt.setColor(tl <= 10 ? '#FF5C8A' : '#ffffff');
+    this.giftTxt.setText(String(G.sack));
+    this.scoreTxt.setText('Score ' + G.score + '   Delivered ' + G.delivered);
+    this.hearts.forEach((h, i) => h.setTexture(i < G.lives ? 'heart' : 'heartEmpty'));
+  }
+}
+
+class End extends Phaser.Scene {
+  constructor() { super('End'); }
+  create(data) {
+    this.add.rectangle(0, 0, W, H, 0x000000, 0.45).setOrigin(0);
+    const g = this.add.graphics(); g.fillStyle(NAVY, 0.95); g.fillRoundedRect(W / 2 - 290, 80, 580, 380, 26); g.lineStyle(5, PINK, 1); g.strokeRoundedRect(W / 2 - 290, 80, 580, 380, 26);
+    g.lineStyle(2, CYAN, 0.6); g.strokeRoundedRect(W / 2 - 280, 90, 560, 360, 20);
+    const st = (size, color, weight) => ({ fontFamily: FONT, fontSize: size + 'px', fontStyle: weight || '800', color: color || '#ffffff', align: 'center' });
+    let title, lines, btn, next;
+    if (data.type === 'level') {
+      title = 'Level Complete!';
+      lines = ['Gift bonus  +' + data.giftBonus, 'Time bonus  +' + data.timeBonus, 'Score: ' + G.score, 'Next up: ' + LEVELS[G.level + 1].name];
+      btn = 'NEXT LEVEL'; next = () => { G.level++; this.go(); };
+    } else if (data.type === 'win') {
+      title = 'Merry Christmas!';
+      lines = ['Every gift was delivered in time!', 'Gift bonus +' + data.giftBonus + '    Time bonus +' + data.timeBonus, 'Final Score: ' + G.score, data.isNew ? 'NEW HIGH SCORE!' : 'High Score: ' + highScore()];
+      btn = 'PLAY AGAIN'; next = () => { resetRun(); this.go(); };
+    } else {
+      title = 'Game Over';
+      lines = [data.reason === 'time' ? 'Christmas morning came too soon!' : 'Out of hearts! The elf needs a cocoa break.', 'Score: ' + G.score, 'Gifts delivered: ' + G.delivered, data.isNew ? 'NEW HIGH SCORE!' : 'High Score: ' + highScore()];
+      btn = 'PLAY AGAIN'; next = () => { resetRun(); this.go(); };
+    }
+    const tt = this.add.text(W / 2, 140, title, st(50, '#ffffff', '900')).setOrigin(0.5).setStroke('#FF00AB', 9).setShadow(4, 5, '#00ABFF', 0, true, false);
+    this.tweens.add({ targets: tt, scale: 1.06, duration: 700, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
+    lines.forEach((l, i) => this.add.text(W / 2, 205 + i * 36, l, st(i === 2 ? 26 : 20, l.indexOf('HIGH') >= 0 ? '#FFD34D' : i === 2 ? '#04EDFB' : '#ffffff')).setOrigin(0.5));
+    this.add.text(W / 2, 440, 'An independent fan channel game by Mouse Secrets', st(12, '#cfe9ff', '600')).setOrigin(0.5).setAlpha(0.8);
+    let ready = false; this.time.delayedCall(700, () => ready = true);
+    const go = () => { if (!ready) return; ready = false; Sound.sfx('click'); next(); };
+    button(this, W / 2, 392, 260, 54, btn, data.type === 'over' ? BLUE : PINK, go);
+    this.input.keyboard.on('keydown-SPACE', go); this.input.keyboard.on('keydown-ENTER', go);
+    if (data.type !== 'over') {
+      const conf = this.add.particles(0, 0, 'spark', { x: { min: W / 2 - 280, max: W / 2 + 280 }, y: 80, lifespan: 2200, speedY: { min: 60, max: 160 }, speedX: { min: -40, max: 40 }, rotate: { min: 0, max: 360 }, scale: { start: 0.7, end: 0.2 }, tint: [PINK, BLUE, CYAN, GOLD], frequency: 60 });
+      this.time.delayedCall(2500, () => conf.stop());
+    }
+  }
+  go() { this.scene.stop('UI'); this.scene.stop('Play'); this.scene.start('Play'); }
+}
+
+// ---------- 5. START THE GAME ----------
+function boot() {
+  window.ELF_GAME = new Phaser.Game({
+    type: Phaser.AUTO, parent: 'game', width: W, height: H, backgroundColor: '#072540',
+    scale: { mode: Phaser.Scale.FIT, autoCenter: Phaser.Scale.CENTER_BOTH },
+    physics: { default: 'arcade', arcade: { gravity: { y: 0 }, debug: false } },
+    audio: { noAudio: true }, input: { activePointers: 3 },
+    scene: [Boot, Title, Play, UI, End]
+  });
+  window.ELF_STATE = G;
+}
+Promise.race([document.fonts ? document.fonts.load('900 40px Outfit') : Promise.resolve(), new Promise(r => setTimeout(r, 1500))]).then(boot, boot);
+</script>
+</body>
+</html>
